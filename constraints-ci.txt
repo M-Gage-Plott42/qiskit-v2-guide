@@ -5,7 +5,7 @@
 
 annotated-types==0.8.0
 antlr4-python3-runtime==4.13.2
-anyio==4.15.1
+anyio==4.16.0
 appnope==1.0.0 ; sys_platform == 'darwin'
 argon2-cffi==25.1.0
 argon2-cffi-bindings==26.1.0
@@ -28,7 +28,7 @@ debugpy==1.8.22
 defusedxml==0.7.1
 dill==0.4.1
 executing==2.3.0
-fastjsonschema==2.22.2
+fastjsonschema==2.22.3
 fonttools==4.68.0
 fqdn==1.6.0
 h11==0.16.0
@@ -39,7 +39,7 @@ ibm-platform-services==0.77.2
 ibm-quantum-schemas==0.13.20261016
 idna==3.20
 ipykernel==7.4.0
-ipython==9.17.1
+ipython==9.18.1
 ipython-pygments-lexers==1.1.1
 ipywidgets==8.1.9
 isoduration==20.11.0
@@ -76,7 +76,7 @@ numpy==2.5.4
 openqasm3==1.0.1
 orjson==3.13.0
 packaging==26.3
-pandas==3.1.0
+pandas==3.1.1
 pandocfilters==1.5.1
 parso==0.8.7
 pexpect==4.9.0 ; sys_platform != 'emscripten' and sys_platform != 'win32'
