@@ -1,5 +1,13 @@
 # PHYS 3810 status
 
+## December 2 project closeout
+
+The owner reports that the PHYS 3810 teaching project is complete. The dated
+entries below record the evidence and open items as of each handoff. The
+December 2 classroom regression on `a765adb` passed 227 tests and thirteen
+fresh-kernel notebooks. The new [research project](../../research/hardware_benchmarking/README.md)
+has its own scope, environment audit and acceptance criteria.
+
 ## November 16 delivery acknowledgement and PR integration
 
 The user reports **Rick has been emailed and printing is complete**. These are

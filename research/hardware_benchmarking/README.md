@@ -1,0 +1,51 @@
+# Hardware-aware quantum experiments
+
+December 2, 2026 · Local project plan based on `a765adb`
+
+**Research question.** On one specified target and layout, how do compilation and noise management change the error and cost of estimating a known quantum observable? Start with states whose answers can be derived on paper. Then apply the same measurement pipeline to an energy whose reference can be computed independently. The primary outputs are error with uncertainty, circuit resources, and executions required. A physically measured result is a later, optional extension.
+
+Start with the [baseline and Runtime audit](AUDIT.md). The [experiment protocol](EXPERIMENT_PROTOCOL.md) fixes the observables, controls, statistical tests, and provisional QPU budget.
+
+## Run the Bell experiment
+
+From the repository root, use a CPython 3.12 environment with the pinned classroom requirements. The default command writes the analytic reference, Qiskit statevector verification, and ideal shots to `artifacts/hardware-benchmarking/bell-ideal-v1.json`.
+
+```bash
+python -m pip install -r requirements-ci.txt
+python -m scripts.run_bell_experiment
+python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-ideal-v1.json
+```
+
+For the calibration-snapshot simulation, create a separate CPython 3.12 environment and run the following. The snapshot is bundled with Runtime. Both Executor-backed primitives use a local fake target.
+
+```bash
+python -m pip install -r requirements-runtime.txt
+python -m pip check
+python -m unittest -v tests.research_runtime_smoke
+python -m scripts.run_bell_experiment --fake-backend
+python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-fake-v1.json
+```
+
+Both commands measure the Bell state in Z and X, and measure an X-on-q0 control in Z, with 256 shots per setting and sampling seed 2026. Outcomes are displayed as `c1c0`. The control must predominantly report `01`. The fake run compiles at optimization level 1 with seed 2026 and maps logical q0 to physical 1 and logical q1 to physical 0. The Estimator independently evaluates `ZZ` and `XX` on the Bell circuit and logical `IZ` on the flipped control. The JSON records those expectation values in that order, along with the client's reported standard deviations.
+
+The sampler summary derives the two correlators and Bell fidelity bound from the counts. The 95% lower confidence bound uses one-sided Clopper–Pearson endpoints with a 0.025 error allocation per basis. It assumes independent repetitions within each setting and trusted measurements. The noisy-snapshot calculation summarizes the simulated circuit-plus-readout outcomes. Readout bias can change this statistic independently of the prepared state's fidelity. See the [measurement derivation](EXPERIMENT_PROTOCOL.md#bell-and-ghz-measurements).
+
+The version 1 record includes the bit convention, sources, exact reference, software versions, seed, shots, counts, OpenQASM 3 circuit SHA-256 fingerprints, layout and estimated fake-target duration. It also includes the fake calibration timestamp and finalized Runtime options when available. Validation checks the record structure, analytic agreement, shot totals, asymmetric controls, labels and count-derived quantities. It can validate either file from the classroom environment without running circuits.
+
+See the [milestone validation](AUDIT.md#bell-milestone-validation) for executed tests and open items.
+
+## Implementation order and acceptance
+
+1. **Make the optional environment installable.** The first milestone repairs the optional-only Pydantic pair in the shared constraints, retaining CPython 3.12, Qiskit 2.6.1, Aer 0.18.2 and Runtime 0.51.0. The Ubuntu checks cover a universal resolution, fresh classroom and Runtime installs, a package inventory comparison and execution of both client primitives. The commands above provide the separate optional-install smoke test.
+2. **Separate the research entry points.** Put reusable circuits, reference math, compilation and experiment manifests in `src/hardware_benchmarking/`. Keep protocols, bounded examples, and any later notebook in `research/hardware_benchmarking/`. Use a small `scripts/` entry point for local experiments, with optional imports inside Runtime-specific paths. Put core, credential-free regressions under `tests/`. Run a separate mandatory test command in the research environment for the optional adapter. A successful base install cannot establish adapter coverage. Do not add research notebooks to the thirteen-notebook classroom inventory or its exporter. Accept when a clean base install can import and execute the exact reference and a fresh research install can reproduce the fake-backend smoke example.
+3. **Build the offline evidence path first.** Produce a versioned manifest, result writer and validator before plotting. Separate experiment identity from execution attempt. Label analytic, exact statevector, finite-shot ideal, calibration-snapshot simulation and physical records explicitly. Require package versions, platform, source revision and dirty status, seeds, circuit fingerprint, logical-to-physical maps, target identity/snapshot time, options, observations, interval method, shots and usage units. Distinguish requested, finalized, returned and unavailable fields. Keep raw outputs and private job records in ignored artifacts. Reject a simulated record labeled physical, missing required provenance, nonfinite estimates and stale cached results. A nonfinite uncertainty yields an explicit unusable interval and reason.
+4. **Implement Bell and GHZ characterization.** Start with two qubits, then three and five. Check exact amplitudes, both measurement bases and asymmetric bit order before adding noise. Compile against one snapshot at all four optimization levels. Report depth, native two-qubit count, duration and routing. Pick the primary layout and compiler setting before looking at sampled performance. Accept when the mixed-state and sign-flipped controls give the predicted distinct outcomes, observable mapping survives a deliberate permutation, and rerunning from the manifest reproduces the deterministic results.
+5. **Compare suppression and mitigation.** Implement raw, measurement-twirled control, TREX, gate-twirled and gated ZNE arms, one intervention at a time. DD is a separate optional comparison if scheduled idle time exists. Use explicit client-side Estimator options and record the expanded program for each arm. Compare paired errors, intervals, shots, wall time and estimated QPU seconds. Accept when raw synthetic fixtures recover known means, variance calculations survive correlated/grouped measurements, and a harmful, ineffective or statistically unresolved intervention is reported faithfully.
+6. **Add the four-site transverse-field Ising model.** Verify the Pauli operator against an independently constructed dense matrix and analytic limits. Fit a bounded Hamiltonian-inspired ansatz with a deterministic local optimizer. Freeze the selected parameters before any noisy comparison. Evaluate exact, ideal ansatz, noisy raw and mitigated energies on matched inputs. Accept when the exact energy, variational bound and layout permutation tests pass and the report decomposes the energy error. Six sites are an extension after four-site acceptance.
+7. **Finish the optional hardware adapter and usage ledger.** Begin with mocks. Separate offline planning, authenticated read-only verification, explicit submission and recovery by ID. Fail closed on unavailable plan, quota, backend or transport evidence. Test crashes before and after submission, ambiguous responses, concurrent invocations, paid or mismatched instances, a pending zero usage and confidential exception text. Accept when even valid dummy credentials trigger zero service constructions during offline runs, and replay/recovery makes zero new submissions. Apply the [usage gates](EXPERIMENT_PROTOCOL.md#future-hardware-stages) before any later physical pilot.
+8. **Validate and package a local candidate.** Run the documented all-profile validator once per required classroom baseline, Ruff, Bash smoke, and pre-commit. Run research-only tests in the pinned research install, including the mock transport, bootstrap/interval tests and complete simulated run. Execute any new notebook from a fresh selected kernel, require all nonempty cells and inspect the executed copy under ignored artifacts. Keep source notebooks output-free. Retain separate passed, failed, skipped and untested totals, including platform and precise versions. A candidate is ready when a clean extraction reproduces the references, manifest and report with no account. The report should show one representative compilation, one GHZ witness with uncertainty, one mitigation comparison at stated cost, and one Ising energy decomposition.
+9. **Request independent review before publication.** Prepare one sanitized runnable ZIP from the identified candidate with a manifest of exact file hashes, source, tests, requirements, license, quickstart and concise evidence. Verify the exact extraction, then provide it and an external review prompt separately. Request reproduction of the environment install, witness, physical layout, mitigation accounting, variational reference, budget calculation and no-submit controls. Reconcile the actual returned findings. Physical execution is a separate decision after local acceptance and owner confirmation of plan, quota and a concrete workload. Local candidate validation is the implementation stopping point.
+
+## Working convention
+
+Use the local `research/hardware-benchmarking` branch from `a765adb`. Keep the teaching history and student-support branch independent. The optional install and offline Bell result are the completed first milestone. The next experimental step is GHZ characterization on the same local target.
