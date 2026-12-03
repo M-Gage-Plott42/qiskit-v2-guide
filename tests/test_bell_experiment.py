@@ -1,13 +1,26 @@
 """Mathematical and record checks that need only the classroom environment."""
 
+from contextlib import redirect_stderr
 from copy import deepcopy
+from io import StringIO
 import json
 import math
+from pathlib import Path
 import socket
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from src.hardware_benchmarking.bell import run_bell, validate_result
+import numpy as np
+from qiskit import QuantumCircuit
+from qiskit.primitives import StatevectorEstimator
+from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+
+from scripts.run_bell_experiment import main
+from src.hardware_benchmarking.bell import ESTIMATOR_LABELS, run_bell, validate_result
+from src.hardware_benchmarking.bell_manifest import build_manifest, verify_manifest
+from src.hardware_benchmarking.measurements import mapped_observable_pub
 
 
 class BellExperimentTests(unittest.TestCase):
@@ -68,3 +81,97 @@ class BellExperimentTests(unittest.TestCase):
         del result["provenance"]["versions"]["qiskit"]
         with self.assertRaisesRegex(ValueError, "package names"):
             validate_result(result)
+
+    def test_noiseless_layout_and_observable_order_on_asymmetric_state(self) -> None:
+        circuit = QuantumCircuit(2)
+        circuit.x(0)
+        backend = GenericBackendV2(2, noise_info=False, seed=2026)
+        isa = generate_preset_pass_manager(
+            optimization_level=0, backend=backend, initial_layout=[1, 0], seed_transpiler=2026,
+        ).run(circuit)
+        self.assertEqual(isa.layout.final_index_layout(), [1, 0])
+        estimator = StatevectorEstimator()
+        bell_labels = ESTIMATOR_LABELS["bell"]
+        pubs = [
+            mapped_observable_pub(isa, bell_labels),
+            mapped_observable_pub(isa, ESTIMATOR_LABELS["control"]),
+            mapped_observable_pub(isa, bell_labels[::-1]),
+            mapped_observable_pub(isa, ("ZI",)),
+        ]
+        first, control, reordered, wrong_qubit = estimator.run(pubs).result()
+        np.testing.assert_allclose(first.data.evs, [-1, 0], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(control.data.evs, [-1], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(reordered.data.evs, [0, -1], atol=1e-12, rtol=0)
+        np.testing.assert_allclose(wrong_qubit.data.evs, [1], atol=1e-12, rtol=0)
+
+    def test_version_one_record_still_validates(self) -> None:
+        old = deepcopy(self.result)
+        old["schema_version"] = 1
+        del old["provenance"]["circuit_serializer"]
+        validate_result(old)
+        with self.assertRaisesRegex(ValueError, "requires a Bell v2 record"):
+            build_manifest(old)
+
+    def test_manifest_rejects_plausible_but_wrong_metadata(self) -> None:
+        result = run_bell(revision="a" * 40, dirty=False)
+        manifest = build_manifest(result)
+        verify_manifest(result, manifest)
+        for location, key, value in (
+            (("ideal", "measurements", "bell_z"), "circuit_sha256", "f" * 64),
+            (("provenance",), "git_revision", "b" * 40),
+            (("provenance", "versions"), "qiskit", "2.6.2"),
+        ):
+            with self.subTest(field=key):
+                changed = deepcopy(result)
+                owner = changed
+                for component in location:
+                    owner = owner[component]
+                owner[key] = value
+                validate_result(changed)
+                with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+                    verify_manifest(changed, manifest)
+        other = deepcopy(manifest)
+        other["manifest_version"] = True
+        with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+            verify_manifest(result, other)
+
+    def test_manifest_allows_different_valid_sample_counts(self) -> None:
+        manifest = build_manifest(self.result)
+        result = deepcopy(self.result)
+        counts = result["ideal"]["measurements"]["bell_z"]["counts"]
+        counts.update({"00": 64, "11": 192})
+        verify_manifest(result, manifest)
+
+    def test_cli_rejects_malformed_json_without_tracebacks(self) -> None:
+        wrong_nested_type = deepcopy(self.result)
+        wrong_nested_type["reference"]["exact_probabilities"] = []
+        for data, message in (
+            (b'{"x":{"key":1,"key":2}}', "duplicate"),
+            (b'{"x":NaN}', "nonfinite"),
+            (b'{"x":Infinity}', "nonfinite"),
+            (b'{"x":1e400}', "nonfinite"),
+            (b'{"x":"\xff"}', "Unicode"),
+            (br'{"x":"\ud800"}', "Unicode"),
+            (b'{"x":', "Expecting value"),
+            (b'[]', "record fields"),
+            (json.dumps(wrong_nested_type).encode(), "exact cases"),
+        ):
+            with self.subTest(message=message), TemporaryDirectory() as directory:
+                path = Path(directory) / "result.json"
+                path.write_bytes(data)
+                errors = StringIO()
+                with patch("sys.argv", ["run_bell_experiment", "--validate", str(path)]), redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as result:
+                        main()
+                self.assertEqual(result.exception.code, 1)
+                self.assertIn(message, errors.getvalue())
+                self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_ideal_schema_rejects_boolean_counts_and_layout_indices(self) -> None:
+        for key, value in (("counts", {"00": 255, "01": 0, "10": 0, "11": True}),
+                           ("shots", True), ("final_layout", [False, True])):
+            with self.subTest(field=key):
+                changed = deepcopy(self.result)
+                changed["ideal"]["measurements"]["bell_z"][key] = value
+                with self.assertRaises(ValueError):
+                    validate_result(changed)

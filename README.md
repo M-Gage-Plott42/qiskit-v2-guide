@@ -101,7 +101,7 @@ This is the default smoke path for reproducibility and debugging.
    - `QISKIT_IBM_CHANNEL=ibm_quantum_platform`
 4. Legacy aliases (`API_KEY`, `INSTANCE`, `CHANNEL`) are also accepted for compatibility.
 5. Never commit `.env` or real credentials.
-6. Run `notebooks/02_ibm_runtime_smoke.ipynb` only when intending to submit a hardware job.
+6. Keep the process flag `QISKIT_ENABLE_LEGACY_HARDWARE_SMOKE` unset for offline work and read-only account verification. A separately authorized legacy cloud smoke run requires the exact process value `1`. Both cloud notebooks check the flag before account access and submission. A value in `.env` has no effect on this flag.
 7. Use current IBM Quantum Platform and docs at <https://quantum.cloud.ibm.com/docs/>.
 
 The helper reads the repository-root `.env` regardless of the notebook working
@@ -111,7 +111,7 @@ legacy aliases. Parsing leaves the process environment unchanged and treats
 
 The runtime notebook:
 
-- initializes `QiskitRuntimeService` from environment or saved account,
+- initializes `QiskitRuntimeService` with an explicit token and instance from the process environment or repository-root `.env`,
 - discovers candidates with `service.backends(simulator=False, operational=True, min_num_qubits=5)`,
 - selects a target with `service.least_busy(...)`,
 - submits a minimal `SamplerV2` job in job mode,

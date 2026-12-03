@@ -4,16 +4,16 @@ December 2, 2026 · Local project plan based on `a765adb`
 
 **Research question.** On one specified target and layout, how do compilation and noise management change the error and cost of estimating a known quantum observable? Start with states whose answers can be derived on paper. Then apply the same measurement pipeline to an energy whose reference can be computed independently. The primary outputs are error with uncertainty, circuit resources, and executions required. A physically measured result is a later, optional extension.
 
-Start with the [baseline and Runtime audit](AUDIT.md). The [experiment protocol](EXPERIMENT_PROTOCOL.md) fixes the observables, controls, statistical tests, and provisional QPU budget.
+Start with the [baseline and Runtime audit](AUDIT.md). The [experiment protocol](EXPERIMENT_PROTOCOL.md) fixes the observables, controls, statistical tests, and provisional QPU budget. See the [primary references](REFERENCES.md) and [reconciled checkpoint](BELL_RECONCILIATION.md) for the scientific and implementation evidence. The [independent review guide](REVIEW_CHECKPOINT.md) identifies the packaged tests and the remaining physical-execution gates.
 
 ## Run the Bell experiment
 
-From the repository root, use a CPython 3.12 environment with the pinned classroom requirements. The default command writes the analytic reference, Qiskit statevector verification, and ideal shots to `artifacts/hardware-benchmarking/bell-ideal-v1.json`.
+From the repository root, use a CPython 3.12 environment with the pinned classroom requirements. The default command writes the analytic reference, Qiskit statevector verification, and ideal shots to `artifacts/hardware-benchmarking/bell-ideal-v2.json`.
 
 ```bash
 python -m pip install -r requirements-ci.txt
 python -m scripts.run_bell_experiment
-python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-ideal-v1.json
+python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-ideal-v2.json
 ```
 
 For the calibration-snapshot simulation, create a separate CPython 3.12 environment and run the following. The snapshot is bundled with Runtime. Both Executor-backed primitives use a local fake target.
@@ -23,16 +23,39 @@ python -m pip install -r requirements-runtime.txt
 python -m pip check
 python -m unittest -v tests.research_runtime_smoke
 python -m scripts.run_bell_experiment --fake-backend
-python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-fake-v1.json
+python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-fake-v2.json
 ```
 
 Both commands measure the Bell state in Z and X, and measure an X-on-q0 control in Z, with 256 shots per setting and sampling seed 2026. Outcomes are displayed as `c1c0`. The control must predominantly report `01`. The fake run compiles at optimization level 1 with seed 2026 and maps logical q0 to physical 1 and logical q1 to physical 0. The Estimator independently evaluates `ZZ` and `XX` on the Bell circuit and logical `IZ` on the flipped control. The JSON records those expectation values in that order, along with the client's reported standard deviations.
 
 The sampler summary derives the two correlators and Bell fidelity bound from the counts. The 95% lower confidence bound uses one-sided Clopper–Pearson endpoints with a 0.025 error allocation per basis. It assumes independent repetitions within each setting and trusted measurements. The noisy-snapshot calculation summarizes the simulated circuit-plus-readout outcomes. Readout bias can change this statistic independently of the prepared state's fidelity. See the [measurement derivation](EXPERIMENT_PROTOCOL.md#bell-and-ghz-measurements).
 
-The version 1 record includes the bit convention, sources, exact reference, software versions, seed, shots, counts, OpenQASM 3 circuit SHA-256 fingerprints, layout and estimated fake-target duration. It also includes the fake calibration timestamp and finalized Runtime options when available. Validation checks the record structure, analytic agreement, shot totals, asymmetric controls, labels and count-derived quantities. It can validate either file from the classroom environment without running circuits.
+The version 2 record adds explicit Estimator observable order, Estimator circuit fingerprints and serializer metadata. The validation-only command still accepts version 1 records. It checks both schema and numerical consistency, including analytic agreement, shot totals, asymmetric controls, labels and count-derived quantities.
+
+For a strict comparison against input metadata from a trusted run, retain a manifest separately and verify a subsequent record against it. The manifest compares the checkout observation, package versions, options, layout, and serialized circuits. Counts and estimates can vary between runs that share this manifest.
+
+```bash
+python -m scripts.run_bell_experiment --fake-backend --write-manifest artifacts/hardware-benchmarking/bell-manifest.json
+python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-fake-v2.json \
+  --expected-manifest artifacts/hardware-benchmarking/bell-manifest.json
+```
+
+Use an independently retained manifest for comparison. A manifest created alongside a record documents the run inputs. Git revision and dirty flag describe the checkout at command start. The circuit SHA-256 covers the OpenQASM 3 representation emitted by the recorded SDK and serializer. Layout is stored explicitly, and equivalent unitaries or SDK versions can yield different digests.
 
 See the [milestone validation](AUDIT.md#bell-milestone-validation) for executed tests and open items.
+
+## Run the GHZ experiment
+
+The classroom environment produces exact and finite-shot ideal results. The optional environment adds the FakeManilaV2 target, compilation sweep and local Aer snapshot sampling.
+
+```bash
+python -m scripts.run_ghz_experiment
+python -m scripts.run_ghz_experiment --fake-backend
+python -m scripts.run_ghz_experiment --validate artifacts/hardware-benchmarking/ghz-fake-v1.json
+python -m scripts.plot_ghz_results artifacts/hardware-benchmarking/ghz-fake-v1.json
+```
+
+Use the second command only in the optional Runtime environment above. The ideal record includes all three widths. Validation and plotting can read the saved snapshot record in the classroom environment. See the [GHZ checkpoint](GHZ_RESULTS.md) for the controls, observed estimates and compiler resource comparison.
 
 ## Implementation order and acceptance
 
@@ -48,4 +71,4 @@ See the [milestone validation](AUDIT.md#bell-milestone-validation) for executed 
 
 ## Working convention
 
-Use the local `research/hardware-benchmarking` branch from `a765adb`. Keep the teaching history and student-support branch independent. The optional install and offline Bell result are the completed first milestone. The next experimental step is GHZ characterization on the same local target.
+Use the local `research/hardware-benchmarking` branch from `a765adb`. The Bell reconciliation and offline GHZ comparison are the current local checkpoint. The next research step is preparing this exact checkpoint for independent review before extending the mitigation study.

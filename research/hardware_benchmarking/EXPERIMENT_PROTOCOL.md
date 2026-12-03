@@ -47,12 +47,14 @@ Model seconds as approximately **2 × sub-jobs + Σ executionsᵢ × (rep_delay 
 
 | Stage | Work priced by the local client | Jobs | Executions | Nominal / sensitivity seconds | Stage allocation |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Pilot | Bell Z and X, 256 shots per setting | 1 | 512 | 2.18 / 4.31 | 15 s |
+| Pilot | Bell Z and X plus X-on-q0 in Z, 256 shots per setting | 1 | 768 | 2.27 / 4.46 | 15 s |
 | Characterization | Widths 2, 3, 5 × two bases × 1,024 | 1 | 6,144 | 4.15 / 7.69 | 60 s |
 | Noise management | Raw 2,048 + measurement twirl 2,048 + TREX 3,072 + gate twirl 2,048 + ZNE 6,144 | 5 | 15,360 | 15.38 / 29.22 | 90 s |
 | Ising | Three points in two bases, raw 6,144 + TREX 7,168 | 2 | 13,312 | 8.66 / 15.99 | 120 s |
 | Replication | Independent GHZ3 raw and TREX block | 2 | 5,120 | 5.79 / 11.07 | 75 s |
-| Total | Planned block, before target-specific repricing | 11 | 40,448 | 36.16 / 68.27 | 360 s |
+| Total | Planned block, before target-specific repricing | 11 | 40,704 | 36.25 / 68.42 | 360 s |
+
+The prospective pilot is Sampler-only and includes the asymmetric bit-order control. Any physical Estimator evaluation needs its own accounting for measurement groups, expanded executions and job overhead. The characterization and later rows price only the specified physical workloads. The larger local control matrix and compilation sweep consume local compute.
 
 The 360 s allocation leaves 240 s in reserve when 600 s are available. The scenario prices one block per listed arm and a limited replication, with nominally equal configuration shots. Additional independent blocks, a matched-total-cost comparison, optional DD and extra layouts each need an explicit incremental estimate. The first block may support only descriptive conclusions. Run all compiler-level sweeps locally. Shrink or drop optional arms if a conservative bound exceeds its allocation. Reprice after each stage. Enforce available spend as the smaller of unused campaign allocation and confirmed remaining quota minus the reserve and outstanding reservations, floored at zero.
 

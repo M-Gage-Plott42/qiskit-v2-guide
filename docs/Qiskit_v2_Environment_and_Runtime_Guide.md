@@ -93,7 +93,7 @@ alias for the same setting; preferred names win within each source. Parsing does
 not modify `os.environ` or expand `${...}`. The classroom validator tests this
 with dummy values and mocked service construction only.
 
-1. Run `notebooks/02_ibm_runtime_smoke.ipynb` only when intending to submit a hardware job.
+For a separately authorized hardware run, give the Jupyter kernel the exact process setting `QISKIT_ENABLE_LEGACY_HARDWARE_SMOKE=1`. Both cloud notebooks check this setting before account access and again before submission. Keep the flag unset for offline use and read-only account verification. The hardware notebook calls require an explicit token and instance and disable saved-account fallback.
 
 IBM Quantum Platform classic was sunset on July 1, 2025. Use current IBM Quantum Platform endpoints and account flows.
 
@@ -104,7 +104,7 @@ This runtime path intentionally uses robust backend discovery (no hardcoded back
 
 ## 6) Legacy notebook
 
-`notebooks/Qiskitv2_QPU_Min_Example.ipynb` has been updated to the same modern runtime pattern and retained only for compatibility with older references.
+`notebooks/Qiskitv2_QPU_Min_Example.ipynb` retains its older entry point and shares the process opt-in and explicit-account requirements.
 
 ## 7) Optional GPU smoke
 
