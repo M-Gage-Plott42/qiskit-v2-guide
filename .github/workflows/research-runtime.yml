@@ -16,13 +16,16 @@ on:
       - scripts/research_records.py
       - scripts/run_bell_experiment.py
       - scripts/run_ghz_experiment.py
+      - scripts/run_ising_experiment.py
       - scripts/run_mitigation_experiment.py
       - src/hardware_benchmarking/**
       - tests/research_runtime_smoke.py
       - tests/research_mitigation_smoke.py
+      - tests/research_ising_smoke.py
       - tests/test_bell_experiment.py
       - tests/test_check_ibm_authentication.py
       - tests/test_ghz_experiment.py
+      - tests/test_ising_experiment.py
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -69,6 +72,7 @@ jobs:
         run: >-
           python -m unittest -v tests.test_bell_experiment tests.test_ghz_experiment
           tests.test_check_ibm_authentication tests.research_runtime_smoke tests.research_mitigation_smoke
+          tests.test_ising_experiment tests.research_ising_smoke
 
       - name: Generate and validate Bell records
         run: |
@@ -93,3 +97,11 @@ jobs:
         run: |
           python -m scripts.run_mitigation_experiment
           python -m scripts.run_mitigation_experiment --validate artifacts/hardware-benchmarking/ghz3-mitigation-v1.json
+
+      - name: Generate and validate the fixed-point Ising benchmarks
+        run: |
+          output=artifacts/hardware-benchmarking
+          python -m scripts.run_ising_experiment
+          python -m scripts.run_ising_experiment --validate "$output/ising4-ideal-v1.json"
+          python -m scripts.run_ising_experiment --fake-backend
+          python -m scripts.run_ising_experiment --validate "$output/ising4-fake-v1.json"
