@@ -34,6 +34,12 @@ For GHZ+ measured in X at seed 2026, all four levels had the same reported resou
 
 These are circuit durations derived from target instruction timings. Future job usage must separately account for shot expansion, repetition delay and sub-job overhead. [Usage protocol](EXPERIMENT_PROTOCOL.md#future-hardware-stages)
 
+## Demonstration walkthrough
+
+Show the regenerated GHZ+ plot and the three observed rows above. Explain that GHZ+, GHZ−, and the incoherent mixture share the endpoint Z histogram. Even parity in the all-X measurement separates the plus phase (1), minus phase (0) and mixture (0.5). The intersection of the commuting Z-endpoint and even-X projectors is the GHZ+ projector, so their separate probabilities yield a lower bound on its expectation.
+
+The X-on-q0 control fixes the sign and bit order when symmetric GHZ measurements could hide a qubit swap. The compiler sweep checks resources and full ideal output distributions across 324 local circuit configurations. The snapshot results depend on the bundled noise and readout model. The proposed next experiment compares the raw GHZ3 baseline with readout and gate interventions at a fixed layout, reporting cost and accuracy separately. Physical results require a separately authorized pilot. [Noise-management protocol](EXPERIMENT_PROTOCOL.md#noise-management)
+
 ## Reproducibility and validation
 
 On Ubuntu 26.04.1 LTS x86-64 with CPython 3.12.15 and pip 26.2.2, fresh classroom and optional environments installed from the existing pins and passed pip check. Tested versions include Qiskit 2.6.1, Aer 0.18.2, Runtime 0.51.0, NumPy 2.5.4 and SciPy 1.18.1.

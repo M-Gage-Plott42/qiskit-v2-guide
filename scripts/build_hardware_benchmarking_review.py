@@ -118,7 +118,7 @@ python -m scripts.run_bell_experiment --fake-backend --write-manifest artifacts/
 python -m scripts.run_bell_experiment --validate artifacts/hardware-benchmarking/bell-fake-v2.json --expected-manifest artifacts/hardware-benchmarking/bell-manifest.json
 python -m scripts.run_ghz_experiment
 python -m scripts.run_ghz_experiment --fake-backend
-python -m scripts.run_ghz_experiment --validate artifacts/hardware-benchmarking/ghz-fake-v1.json
+python -m scripts.run_ghz_experiment --validate artifacts/hardware-benchmarking/ghz-fake-v1.json --replay-compilation
 python -m scripts.plot_ghz_results artifacts/hardware-benchmarking/ghz-fake-v1.json
 ```
 

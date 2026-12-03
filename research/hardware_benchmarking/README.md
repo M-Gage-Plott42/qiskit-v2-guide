@@ -32,7 +32,7 @@ The sampler summary derives the two correlators and Bell fidelity bound from the
 
 The version 2 record adds explicit Estimator observable order, Estimator circuit fingerprints and serializer metadata. The validation-only command still accepts version 1 records. It checks both schema and numerical consistency, including analytic agreement, shot totals, asymmetric controls, labels and count-derived quantities.
 
-For a strict comparison against input metadata from a trusted run, retain a manifest separately and verify a subsequent record against it. The manifest compares the checkout observation, package versions, options, layout, and serialized circuits. Counts and estimates can vary between runs that share this manifest.
+For a strict comparison against a trusted run, retain a manifest separately and verify a subsequent record against it. Bell result schema v2 is independent of the manifest version. New manifests use version 2 and cover the checkout observation, package versions, options, layouts, circuit fingerprints, and Sampler depth, two-qubit count, and estimated duration. Retained version 1 manifests still verify against their original input fields. Their comparison has no circuit-resource coverage. Counts and estimates can vary between runs that share either manifest.
 
 ```bash
 python -m scripts.run_bell_experiment --fake-backend --write-manifest artifacts/hardware-benchmarking/bell-manifest.json
@@ -51,11 +51,11 @@ The classroom environment produces exact and finite-shot ideal results. The opti
 ```bash
 python -m scripts.run_ghz_experiment
 python -m scripts.run_ghz_experiment --fake-backend
-python -m scripts.run_ghz_experiment --validate artifacts/hardware-benchmarking/ghz-fake-v1.json
+python -m scripts.run_ghz_experiment --validate artifacts/hardware-benchmarking/ghz-fake-v1.json --replay-compilation
 python -m scripts.plot_ghz_results artifacts/hardware-benchmarking/ghz-fake-v1.json
 ```
 
-Use the second command only in the optional Runtime environment above. The ideal record includes all three widths. Validation and plotting can read the saved snapshot record in the classroom environment. See the [GHZ checkpoint](GHZ_RESULTS.md) for the controls, observed estimates and compiler resource comparison.
+Use the optional Runtime environment for the fake-backend run and compilation replay. The replay reconstructs the 324 circuits and compares their target, fingerprints, layouts, and resources without resampling. Record validation without `--replay-compilation` and plotting can read the saved snapshot in the classroom environment. See the [GHZ checkpoint](GHZ_RESULTS.md) for the controls, observed estimates and compiler resource comparison.
 
 ## Implementation order and acceptance
 
@@ -71,4 +71,4 @@ Use the second command only in the optional Runtime environment above. The ideal
 
 ## Working convention
 
-Use the local `research/hardware-benchmarking` branch from `a765adb`. The Bell reconciliation and offline GHZ comparison are the current local checkpoint. The next research step is preparing this exact checkpoint for independent review before extending the mitigation study.
+Use the `research/hardware-benchmarking` branch. The next research experiment is the bounded offline GHZ3 mitigation comparison described in the [protocol](EXPERIMENT_PROTOCOL.md#noise-management). The [review checkpoint](REVIEW_CHECKPOINT.md) captures the audit disposition and the separate research CI gate.

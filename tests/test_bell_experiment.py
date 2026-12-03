@@ -142,6 +142,35 @@ class BellExperimentTests(unittest.TestCase):
         counts.update({"00": 64, "11": 192})
         verify_manifest(result, manifest)
 
+    def test_manifest_v2_rejects_changed_sampler_resources(self) -> None:
+        manifest = build_manifest(self.result)
+        self.assertEqual(manifest["manifest_version"], 2)
+        retained = manifest["sampler_circuits"]["ideal"]["bell_z"]
+        self.assertIsNone(retained["estimated_duration_s"])
+        for field in ("depth", "two_qubit_gates"):
+            with self.subTest(field=field):
+                changed = deepcopy(self.result)
+                changed["ideal"]["measurements"]["bell_z"][field] = 999
+                validate_result(changed)
+                with self.assertRaisesRegex(ValueError, "manifest mismatch: sampler_circuits"):
+                    verify_manifest(changed, manifest)
+
+    def test_manifest_v1_remains_readable_with_original_scope(self) -> None:
+        manifest = build_manifest(self.result)
+        manifest["manifest_version"] = 1
+        # Match the sampler metadata retained by the original manifest format.
+        manifest["sampler_circuits"]["ideal"] = {
+            name: {"circuit_sha256": row["circuit_sha256"], "final_layout": row["final_layout"]}
+            for name, row in self.result["ideal"]["measurements"].items()
+        }
+        verify_manifest(self.result, manifest)
+        changed = deepcopy(self.result)
+        changed["ideal"]["measurements"]["bell_z"]["depth"] = 999
+        verify_manifest(changed, manifest)
+        changed["ideal"]["measurements"]["bell_z"]["circuit_sha256"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "manifest mismatch: sampler_circuits"):
+            verify_manifest(changed, manifest)
+
     def test_cli_rejects_malformed_json_without_tracebacks(self) -> None:
         wrong_nested_type = deepcopy(self.result)
         wrong_nested_type["reference"]["exact_probabilities"] = []

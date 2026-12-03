@@ -132,3 +132,33 @@ class OfflineRuntimeGHZTests(unittest.TestCase):
                     row["mapped_exact"]["control"]["evs"] = [0, 1, -1]
                 with self.assertRaises(ValueError):
                     validate_ghz(record)
+
+    def test_compiler_replay_accepts_all_324_and_rejects_forged_resources(self) -> None:
+        from src.hardware_benchmarking.ghz import replay_ghz_compilation, validate_ghz
+
+        self.assertEqual(replay_ghz_compilation(self.record), 324)
+        for field, value in (
+            ("depth", 999),
+            ("isa_sha256", "0" * 64),
+            ("duration_s", 1.0),
+            ("native_two_qubit_gates", {"cx": 99}),
+            ("final_layout", [3, 4]),
+        ):
+            with self.subTest(field=field):
+                forged = deepcopy(self.record)
+                forged["widths"]["2"]["compilation"][0]["circuits"]["plus_x"][field] = value
+                validate_ghz(forged)
+                with self.assertRaisesRegex(ValueError, f"replay mismatch.*{field}"):
+                    replay_ghz_compilation(forged)
+
+    def test_compiler_replay_requires_the_recorded_target_and_versions(self) -> None:
+        from src.hardware_benchmarking.ghz import replay_ghz_compilation
+
+        forged = deepcopy(self.record)
+        forged["target"]["calibration_utc"] = "2000-01-01T00:00:00+00:00"
+        with self.assertRaisesRegex(ValueError, "target metadata mismatch"):
+            replay_ghz_compilation(forged)
+        forged = deepcopy(self.record)
+        forged["provenance"]["packages"]["qiskit"] = "0.0.0"
+        with self.assertRaisesRegex(ValueError, "package version mismatch: qiskit"):
+            replay_ghz_compilation(forged)

@@ -1,0 +1,88 @@
+name: Research Runtime
+
+on:
+  push:
+    branches:
+      - research/hardware-benchmarking
+  pull_request:
+    paths:
+      - .github/workflows/research-runtime.yml
+      - constraints-ci.txt
+      - requirements.txt
+      - requirements-runtime.txt
+      - research/hardware_benchmarking/**
+      - scripts/check_ibm_authentication.py
+      - scripts/plot_ghz_results.py
+      - scripts/research_records.py
+      - scripts/run_bell_experiment.py
+      - scripts/run_ghz_experiment.py
+      - src/hardware_benchmarking/**
+      - tests/research_runtime_smoke.py
+      - tests/test_bell_experiment.py
+      - tests/test_check_ibm_authentication.py
+      - tests/test_ghz_experiment.py
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  research-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MPLBACKEND: Agg
+      OMP_NUM_THREADS: "2"
+      RAYON_NUM_THREADS: "2"
+    steps:
+      - name: Check out the exact research head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Verify the checked-out revision
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          actual_sha="$(git rev-parse HEAD)"
+          printf 'Research source: %s\n' "$actual_sha"
+          test "$actual_sha" = "$EXPECTED_SHA"
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install and verify pinned Runtime dependencies
+        run: |
+          python -m pip install --upgrade pip==26.2.2
+          python -m pip install -r requirements-runtime.txt
+          python -m pip check
+
+      - name: Run offline research and mocked authentication tests
+        run: >-
+          python -m unittest -v tests.test_bell_experiment tests.test_ghz_experiment
+          tests.test_check_ibm_authentication tests.research_runtime_smoke
+
+      - name: Generate and validate Bell records
+        run: |
+          output=artifacts/hardware-benchmarking
+          python -m scripts.run_bell_experiment
+          python -m scripts.run_bell_experiment --validate "$output/bell-ideal-v2.json"
+          python -m scripts.run_bell_experiment --fake-backend --write-manifest "$output/bell-manifest.json"
+          python -m scripts.run_bell_experiment --validate "$output/bell-fake-v2.json" \
+            --expected-manifest "$output/bell-manifest.json"
+
+      - name: Generate GHZ records, replay compilation, and verify the plot
+        run: |
+          output=artifacts/hardware-benchmarking
+          python -m scripts.run_ghz_experiment
+          python -m scripts.run_ghz_experiment --validate "$output/ghz-ideal-v1.json"
+          python -m scripts.run_ghz_experiment --fake-backend
+          python -m scripts.run_ghz_experiment --validate "$output/ghz-fake-v1.json" --replay-compilation
+          python -m scripts.plot_ghz_results "$output/ghz-fake-v1.json"
+          python -c 'from PIL import Image; Image.open("artifacts/hardware-benchmarking/ghz-benchmark.png").verify()'

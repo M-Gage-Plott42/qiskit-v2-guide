@@ -7,8 +7,11 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from qiskit import ClassicalRegister, QuantumCircuit
+from qiskit.providers.fake_provider import GenericBackendV2
+from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 
-from src.hardware_benchmarking.ghz import WIDTHS, run_ghz, validate_ghz
+from src.hardware_benchmarking.ghz import WIDTHS, _verify_compiled_distribution, run_ghz, validate_ghz
 
 
 class OfflineGHZTests(unittest.TestCase):
@@ -85,3 +88,20 @@ class OfflineGHZTests(unittest.TestCase):
         record["widths"]["3"]["ideal"]["summary"]["plus"]["fidelity_lower_bound_estimate"] = 0.0
         with self.assertRaisesRegex(ValueError, "from counts"):
             validate_ghz(record)
+
+    def test_compiled_distribution_fails_with_swapped_classical_wires(self) -> None:
+        logical = QuantumCircuit(2)
+        logical.add_register(ClassicalRegister(2, "c"))
+        logical.x(0)
+        logical.measure([0, 1], [0, 1])
+        backend = GenericBackendV2(2, seed=2026, noise_info=False)
+        manager = generate_preset_pass_manager(1, backend=backend, initial_layout=[1, 0], seed_transpiler=2026)
+        compiled = manager.run(logical)
+        _verify_compiled_distribution(compiled, 2, "control_z")
+
+        for index, instruction in enumerate(compiled.data):
+            if instruction.operation.name == "measure":
+                classical = compiled.find_bit(instruction.clbits[0]).index
+                compiled.data[index] = instruction.replace(clbits=[compiled.clbits[1 - classical]])
+        with self.assertRaisesRegex(ValueError, "distribution differs"):
+            _verify_compiled_distribution(compiled, 2, "control_z")

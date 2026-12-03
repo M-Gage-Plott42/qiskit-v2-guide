@@ -10,7 +10,7 @@ import numpy as np
 from qiskit import ClassicalRegister, QuantumCircuit
 from qiskit.exceptions import QiskitError
 from qiskit.primitives import StatevectorEstimator, StatevectorSampler
-from qiskit.quantum_info import DensityMatrix
+from qiskit.quantum_info import DensityMatrix, Statevector
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 
 from .measurements import binomial_lower_limit, circuit_fingerprint, mapped_observable_pub
@@ -29,6 +29,7 @@ PREPARATIONS = ("plus", "minus", "zero", "one")
 SETTINGS = tuple(f"{state}_{basis}" for state in PREPARATIONS for basis in BASES) + ("control_z",)
 TARGET = "fake_manila"
 ARMS = {"ideal": "ideal_simulation", "snapshot": "calibration_snapshot_simulation"}
+PROBABILITY_ATOL = 1e-12
 
 
 def _preparations(width: int) -> dict[str, QuantumCircuit]:
@@ -147,6 +148,34 @@ def _draw_counts(sampler, circuits: dict[str, QuantumCircuit], shots: dict) -> d
     }
 
 
+def _verify_compiled_distribution(circuit: QuantumCircuit, width: int, setting: str) -> None:
+    """Check the full noiseless distribution in the actual classical-bit order."""
+    measurements = [
+        (circuit.find_bit(instruction.clbits[0]).index, circuit.find_bit(instruction.qubits[0]).index)
+        for instruction in circuit.data if instruction.operation.name == "measure"
+    ]
+    classical, physical = zip(*sorted(measurements)) if measurements else ((), ())
+    if classical != tuple(range(width)) or circuit.num_clbits != width or len(set(physical)) != width:
+        raise ValueError(f"Compiled {width}-qubit {setting} has an invalid classical measurement mapping")
+
+    # Statevector marginalizes unused physical qubits and orders the remaining
+    # bit positions as c[0], c[1], ... using the compiled measurement wires.
+    preparation_circuit = circuit.remove_final_measurements(inplace=False)
+    if any(instruction.operation.name == "measure" for instruction in preparation_circuit.data):
+        raise ValueError(f"Compiled {width}-qubit {setting} has nonterminal measurement")
+    state = Statevector.from_instruction(preparation_circuit)
+    observed = state.probabilities(qargs=list(physical))
+    preparation, basis = setting.split("_")
+    expected = _analytic(width, preparation, basis)
+    if not np.allclose(observed, expected, atol=PROBABILITY_ATOL, rtol=0):
+        difference = np.max(np.abs(observed - expected))
+        raise ValueError(
+            f"Compiled {width}-qubit {setting} distribution differs from analytic probabilities by {difference:.3g}"
+        )
+    if physical != tuple(circuit.layout.final_index_layout()):
+        raise ValueError(f"Compiled {width}-qubit {setting} measurement mapping disagrees with its final layout")
+
+
 def _compile(circuits: dict[str, QuantumCircuit], width: int, target) -> tuple[list[dict], dict]:
     sweep = []
     primary = {}
@@ -162,11 +191,15 @@ def _compile(circuits: dict[str, QuantumCircuit], width: int, target) -> tuple[l
             two_qubit = {}
             for instruction in circuit.data:
                 gate = instruction.operation.name
-                if len(instruction.qubits) == 2 and gate != "barrier":
-                    physical = tuple(circuit.find_bit(qubit).index for qubit in instruction.qubits)
-                    if not target.instruction_supported(operation_name=gate, qargs=physical):
-                        raise ValueError(f"Compiled two-qubit operation {gate} is unsupported on {physical}")
+                if gate == "barrier":  # Compiler directive and not a target operation.
+                    continue
+                physical = tuple(circuit.find_bit(qubit).index for qubit in instruction.qubits)
+                if not target.instruction_supported(operation_name=gate, qargs=physical):
+                    title = _setting_title(width, name, level, seed)
+                    raise ValueError(f"Compiled {title}: {gate} unsupported on {physical}")
+                if len(physical) == 2:
                     two_qubit[gate] = two_qubit.get(gate, 0) + 1
+            _verify_compiled_distribution(circuit, width, name)
             try:
                 duration = float(circuit.estimate_duration(target, unit="s"))
             except QiskitError:
@@ -187,6 +220,10 @@ def _compile(circuits: dict[str, QuantumCircuit], width: int, target) -> tuple[l
     return sweep, primary
 
 
+def _setting_title(width: int, setting: str, level: int, seed: int) -> str:
+    return f"width {width}, {setting}, optimization {level}, seed {seed}"
+
+
 def _mapped_exact(primary: dict[str, QuantumCircuit], width: int) -> dict:
     # The X-on-q0 control makes the first and last logical Z roles distinguishable.
     labels = {
@@ -205,24 +242,29 @@ def _mapped_exact(primary: dict[str, QuantumCircuit], width: int) -> dict:
     }
 
 
+def _snapshot_backend():
+    from qiskit_ibm_runtime.fake_provider import FakeManilaV2
+
+    backend = FakeManilaV2()
+    if any(edge not in backend.coupling_map.get_edges() for edge in zip(LAYOUT, LAYOUT[1:])):
+        raise ValueError("The fixed path is unavailable on the fake target")
+    return backend, {
+        "name": backend.name,
+        "calibration_utc": backend.properties().last_update_date.astimezone(UTC).isoformat(),
+        "path": list(LAYOUT),
+        "primitive": "qiskit_aer.primitives.SamplerV2",
+    }
+
+
 def run_ghz(*, fake_backend: bool = False, revision: str | None = None, dirty: bool | None = None) -> dict:
     """Run widths 2, 3 and 5 using pinned local simulators."""
     packages = {package: version(package) for package in ("numpy", "qiskit", "scipy")}
     snapshot = None
     if fake_backend:
         from qiskit_aer.primitives import SamplerV2 as AerSampler
-        from qiskit_ibm_runtime.fake_provider import FakeManilaV2
 
-        backend = FakeManilaV2()
-        if any(edge not in backend.coupling_map.get_edges() for edge in zip(LAYOUT, LAYOUT[1:])):
-            raise ValueError("The fixed path is unavailable on the fake target")
+        backend, snapshot = _snapshot_backend()
         packages.update({package: version(package) for package in ("qiskit-aer", "qiskit-ibm-runtime")})
-        snapshot = {
-            "name": backend.name,
-            "calibration_utc": backend.properties().last_update_date.astimezone(UTC).isoformat(),
-            "path": list(LAYOUT),
-            "primitive": "qiskit_aer.primitives.SamplerV2",
-        }
 
     widths = {}
     for width in WIDTHS:
@@ -266,6 +308,31 @@ def run_ghz(*, fake_backend: bool = False, revision: str | None = None, dirty: b
     return record
 
 
+def replay_ghz_compilation(record: dict) -> int:
+    """Rebuild stored compiler evidence locally and return the number of circuits checked."""
+    validate_ghz(record)
+    if record["target"] is None:
+        raise ValueError("GHZ compilation replay requires a fake-backend record")
+    backend, target = _snapshot_backend()
+    if record["target"] != target:
+        raise ValueError("GHZ compilation replay target metadata mismatch")
+    for package, recorded in record["provenance"]["packages"].items():
+        if version(package) != recorded:
+            raise ValueError(f"GHZ compilation replay package version mismatch: {package}")
+    count = 0
+    for width in WIDTHS:
+        actual, _ = _compile(_measured(_preparations(width)), width, backend.target)
+        stored = record["widths"][str(width)]["compilation"]
+        for current, previous in zip(actual, stored, strict=True):
+            for name, data in current["circuits"].items():
+                title = _setting_title(width, name, current["optimization_level"], current["seed"])
+                for field, value in data.items():
+                    if value != previous["circuits"][name][field]:
+                        raise ValueError(f"GHZ compilation replay mismatch in {title}: {field}")
+                count += 1
+    return count
+
+
 def _require(condition: bool, field: str) -> None:
     if not condition:
         raise ValueError(f"Invalid GHZ result: {field}")
@@ -285,6 +352,11 @@ def _is_digest(value, length: int = 64) -> bool:
 
 def _analytic(width: int, state: str, basis: str) -> list[float]:
     size = 1 << width
+    deterministic_z = {"zero": 0, "one": size - 1, "control": 1}
+    if state in deterministic_z:
+        if basis == "x":
+            return [1 / size] * size
+        return [float(bit == deterministic_z[state]) for bit in range(size)]
     if basis == "z":
         return [0.5] + [0.0] * (size - 2) + [0.5]
     if state == "mixture":
