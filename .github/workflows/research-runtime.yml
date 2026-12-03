@@ -16,8 +16,10 @@ on:
       - scripts/research_records.py
       - scripts/run_bell_experiment.py
       - scripts/run_ghz_experiment.py
+      - scripts/run_mitigation_experiment.py
       - src/hardware_benchmarking/**
       - tests/research_runtime_smoke.py
+      - tests/research_mitigation_smoke.py
       - tests/test_bell_experiment.py
       - tests/test_check_ibm_authentication.py
       - tests/test_ghz_experiment.py
@@ -66,7 +68,7 @@ jobs:
       - name: Run offline research and mocked authentication tests
         run: >-
           python -m unittest -v tests.test_bell_experiment tests.test_ghz_experiment
-          tests.test_check_ibm_authentication tests.research_runtime_smoke
+          tests.test_check_ibm_authentication tests.research_runtime_smoke tests.research_mitigation_smoke
 
       - name: Generate and validate Bell records
         run: |
@@ -86,3 +88,8 @@ jobs:
           python -m scripts.run_ghz_experiment --validate "$output/ghz-fake-v1.json" --replay-compilation
           python -m scripts.plot_ghz_results "$output/ghz-fake-v1.json"
           python -c 'from PIL import Image; Image.open("artifacts/hardware-benchmarking/ghz-benchmark.png").verify()'
+
+      - name: Generate and validate the offline mitigation comparison
+        run: |
+          python -m scripts.run_mitigation_experiment
+          python -m scripts.run_mitigation_experiment --validate artifacts/hardware-benchmarking/ghz3-mitigation-v1.json

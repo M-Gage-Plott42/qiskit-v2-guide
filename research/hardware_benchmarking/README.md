@@ -71,4 +71,4 @@ Use the optional Runtime environment for the fake-backend run and compilation re
 
 ## Working convention
 
-Use the `research/hardware-benchmarking` branch. The next research experiment is the bounded offline GHZ3 mitigation comparison described in the [protocol](EXPERIMENT_PROTOCOL.md#noise-management). The [review checkpoint](REVIEW_CHECKPOINT.md) captures the audit disposition and the separate research CI gate.
+Use the `research/hardware-benchmarking` branch. The [offline GHZ3 mitigation comparison](MITIGATION_RESULTS.md) implements the noise-management design in the [protocol](EXPERIMENT_PROTOCOL.md#noise-management). The [review checkpoint](REVIEW_CHECKPOINT.md) captures the Bell/GHZ audit disposition and the separate research CI gate.
