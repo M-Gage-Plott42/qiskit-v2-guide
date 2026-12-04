@@ -28,3 +28,24 @@ The reviewer executed ten authentication mock tests, seven malformed-JSON checks
 The research package defaults to credential-free execution. Use the [manual authentication procedure](AUTHENTICATION.md) from an owner-controlled terminal with explicit, privately entered credentials only when checking authenticated reachability. Authentication and dashboard capacity have different acceptance criteria. The owner checks current Open Plan quota in the dashboard immediately before any later, separately authorized execution. Discover backend availability at the time of that check. Account and workload identifiers belong in private operator records.
 
 The proposed physical pilot remains Sampler-only with 768 executions. The campaign allocation is 360 seconds, with a 240-second reserve conditional on a full 600-second standard allocation at execution time. The [usage model](EXPERIMENT_PROTOCOL.md#future-hardware-stages) documents target-specific repricing and the remaining authorization, transport, deduplication and usage-reconciliation gates.
+
+## Independent review of the full offline candidate
+
+The reviewer examined `hardware-benchmarking-review-c9aba37ee172.zip` from `c9aba37ee1729eaf112270e849ed1fdd74ae5219`. The local CRC, inventory, 37 payload hashes, manifest SHA-256 and receipt SHA-256 matched the sealed delivery. All nine retained execution artifacts matched the receipt locally. Those output files were outside the reviewer's attached payload.
+
+The review independently passed archive and syntax checks, ten mocked authentication tests, and its mathematical and synthetic-record checks. The reviewer confirmed the actual exact-head GitHub Actions run with 55 tests and 324 GHZ compiler replays. Its own CPython 3.13.5 environment lacked Python 3.12 and the pinned Qiskit stack. The fresh 35-test classroom and 55-test Runtime extraction runs remain local evidence for the sealed candidate. [Exact-head CI](https://github.com/M-Gage-Plott42/qiskit-v2-guide/actions/runs/47220228391)
+
+The report named a ZNE patch with SHA-256 `aad272c4662c0fe2209779a9ba3206064f35ae0935971c84b8ca0fb34c449a00` and a companion hash file. Only the report text was available locally. The two affected source files matched the sealed archive and exact Git blobs before editing. Each finding was reproduced against that source and corrected independently. Byte-level validation of the proposed patch and its after-file hashes remains unavailable.
+
+- **P2-01 resolved locally.** A sealed finite ZNE record with a synthetic missing detailed uncertainty and matching marker originally passed with a finite diagnostic. The corrected status requires per-factor, ensemble and extrapolation uncertainty for that observable. Marked missing values remain representable as incomplete diagnostics.
+- **P2-02 resolved locally.** A 0.01 discrepancy between the reported estimate and its zero-noise fit originally passed. The corrected validator requires the two finite fields to agree within absolute tolerance `1e-12`. The new checks preserve the case where one or both fields are unavailable and explicitly marked.
+- **Bell, GHZ, Ising and resource accounting accepted.** Bell manifest compatibility, the GHZ replay, the per-state confidence bound, the mitigation counts and the Ising reference agree across the reviewed evidence. The Ising optimizer comparison used a different dense objective implementation and SciPy version, with numerical agreement and different zero-start evaluation counts.
+- **Physical execution remains gated.** Independent authentication evidence consists of mock tests. A future physical pilot needs verified account access, fresh quota and target information, a priced manifest, explicit authorization, submission transport and deduplication tests, recovery, and usage reconciliation.
+
+The original finite-valued simulation record remains compatible. A new publication proposal needs exact-head CI on the corrected revision. The sealed archives and original validation receipts retain their original identities.
+
+### Local verification of the corrections
+
+In the reused CPython 3.12.15 review environments with Qiskit 2.6.1, Aer 0.18.2 and optional Runtime 0.51.0, the two new regression methods produced four expected failing assertions against the original code. The patched working tree passed all seven tests in `python -m unittest -v tests.research_mitigation_smoke` and validated the unmodified sealed mitigation record. All 28 freshly simulated arm results matched the sealed estimates, diagnostics, summaries and execution accounting.
+
+The local Research Runtime workflow commands passed 57 tests, including Bell and Ising validation and all 324 GHZ compiler replays. The classroom all-profile validator passed 268 tests and 13 fresh-kernel notebooks. Bash smoke, Ruff, pre-commit and dependency checks passed. These are local results for the corrections. GitHub's passing CI run remains associated with `c9aba37`.

@@ -79,6 +79,42 @@ class MitigationSmokeTests(unittest.TestCase):
         self.assertEqual(zne["zne_diagnostics"][0]["status"], "incomplete_fit_or_uncertainty")
         validate_mitigation(record)
 
+    def test_missing_detailed_zne_uncertainties_invalidate_finite_status(self) -> None:
+        for field, index in (
+            ("stds_noise_factors", [0, 1]),
+            ("ensemble_stds_noise_factors", [0, 1]),
+            ("stds_extrapolated", [0, 0, 2]),
+        ):
+            with self.subTest(field=field):
+                record = deepcopy(self.record)
+                zne = record["blocks"][0]["runs"]["zne"]
+                container = zne["data"][field]
+                for axis in index[:-1]:
+                    container = container[axis]
+                container[index[-1]] = None
+                zne["nonfinite"].append({"field": field, "index": index, "value": "inf"})
+                with self.assertRaisesRegex(ValueError, "ZNE diagnostics"):
+                    validate_mitigation(record)
+                zne["zne_diagnostics"] = _zne_diagnostics(zne["data"])
+                self.assertEqual(zne["zne_diagnostics"][0]["status"], "incomplete_fit_or_uncertainty")
+                self.assertEqual(zne["zne_diagnostics"][1]["status"], "finite_model_uncertainty")
+                validate_mitigation(record)
+
+    def test_zne_expectation_matches_fitted_zero_noise_value_when_available(self) -> None:
+        record = deepcopy(self.record)
+        zne = record["blocks"][0]["runs"]["zne"]
+        zero = zne["data"]["evs_extrapolated"][1][0]
+        zero[0] += 5e-13
+        validate_mitigation(record)
+        zero[0] += 0.01
+        with self.assertRaisesRegex(ValueError, "ZNE zero-noise expectation"):
+            validate_mitigation(record)
+        zero[0] = None
+        zne["nonfinite"].append({"field": "evs_extrapolated", "index": [1, 0, 0], "value": "nan"})
+        zne["zne_diagnostics"] = _zne_diagnostics(zne["data"])
+        self.assertEqual(zne["zne_diagnostics"][1]["status"], "incomplete_fit_or_uncertainty")
+        validate_mitigation(record)
+
     def test_forged_counts_labels_or_summary_are_rejected(self) -> None:
         for subject in ("expanded cost", "source", "summaries"):
             with self.subTest(subject=subject):

@@ -123,13 +123,15 @@ def _array_data(data) -> tuple[dict, list]:
 
 def _zne_diagnostics(data: dict) -> list[dict]:
     diagnostics = []
-    for observed, predicted, uncertainty in zip(
-        data["evs_noise_factors"], data["evs_extrapolated"], data["stds"], strict=True,
-    ):
-        fitted = predicted[0]
+    for index, observed in enumerate(data["evs_noise_factors"]):
+        fitted = data["evs_extrapolated"][index][0]
+        complete = None not in (
+            data["evs"][index], data["stds"][index], *observed, *fitted,
+            *data["stds_noise_factors"][index], *data["ensemble_stds_noise_factors"][index],
+            *data["stds_extrapolated"][index][0],
+        )
         diagnostics.append({
-            "status": "finite_model_uncertainty"
-            if uncertainty is not None and None not in (*observed, *fitted) else "incomplete_fit_or_uncertainty",
+            "status": "finite_model_uncertainty" if complete else "incomplete_fit_or_uncertainty",
             "two_lowest_factor_intercept": 1.5 * observed[0] - 0.5 * observed[1]
             if observed[0] is not None and observed[1] is not None else None,
             "max_abs_fit_residual": max(abs(raw - fit) for raw, fit in zip(observed, fitted[1:], strict=True))
@@ -298,6 +300,12 @@ def _validate_data(run: dict, arm: str) -> None:
         missing.remove(location)
     _require(not missing, f"{arm} unreported nonfinite values")
     if arm == "zne":
+        # With one extrapolator and the zero-noise point first, both SDK fields
+        # describe the same estimate whenever the pair is available.
+        for estimate, fitted in zip(data["evs"], data["evs_extrapolated"], strict=True):
+            zero_noise = fitted[0][0]
+            if estimate is not None and zero_noise is not None:
+                _require(abs(estimate - zero_noise) <= 1e-12, "ZNE zero-noise expectation disagrees with fitted value")
         _require(run.get("zne_diagnostics") == _zne_diagnostics(data), "ZNE diagnostics")
     else:
         _require("zne_diagnostics" not in run, f"{arm} unexpected ZNE diagnostics")
