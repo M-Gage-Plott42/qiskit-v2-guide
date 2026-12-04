@@ -1,4 +1,4 @@
-# Bell and GHZ review checkpoint
+# Offline research review checkpoint
 
 The archive manifest identifies the exact source revision and payload checksums. The archive contains the offline research source, tests, environment pins and reproducibility instructions. Both the ideal and calibration-snapshot runs use local computation. The fake target and its calibration timestamp describe a bundled simulation input.
 
@@ -27,7 +27,7 @@ The reviewer executed ten authentication mock tests, seven malformed-JSON checks
 
 The research package defaults to credential-free execution. Use the [manual authentication procedure](AUTHENTICATION.md) from an owner-controlled terminal with explicit, privately entered credentials only when checking authenticated reachability. Authentication and dashboard capacity have different acceptance criteria. The owner checks current Open Plan quota in the dashboard immediately before any later, separately authorized execution. Discover backend availability at the time of that check. Account and workload identifiers belong in private operator records.
 
-The proposed physical pilot remains Sampler-only with 768 executions. The campaign allocation is 360 seconds, with a 240-second reserve conditional on a full 600-second standard allocation at execution time. The [usage model](EXPERIMENT_PROTOCOL.md#future-hardware-stages) documents target-specific repricing and the remaining authorization, transport, deduplication and usage-reconciliation gates.
+The proposed physical pilot remains Sampler-only with 768 executions. The active [physical campaign plan](PHYSICAL_CAMPAIGN.md) records the provisional 10-RU allocation and separates pricing from permission to execute. The earlier 360-second proposal remains historical evidence in the sealed candidate.
 
 ## Independent review of the full offline candidate
 
@@ -49,3 +49,15 @@ The original finite-valued simulation record remains compatible. A new publicati
 In the reused CPython 3.12.15 review environments with Qiskit 2.6.1, Aer 0.18.2 and optional Runtime 0.51.0, the two new regression methods produced four expected failing assertions against the original code. The patched working tree passed all seven tests in `python -m unittest -v tests.research_mitigation_smoke` and validated the unmodified sealed mitigation record. All 28 freshly simulated arm results matched the sealed estimates, diagnostics, summaries and execution accounting.
 
 The local Research Runtime workflow commands passed 57 tests, including Bell and Ising validation and all 324 GHZ compiler replays. The classroom all-profile validator passed 268 tests and 13 fresh-kernel notebooks. Bash smoke, Ruff, pre-commit and dependency checks passed. These are local results for the corrections. GitHub's passing CI run remains associated with `c9aba37`.
+
+## Final independent acceptance of the corrected candidate
+
+The reviewer inspected `hardware-benchmarking-review-94d7fb7da300.zip` for `94d7fb7da30011be8bc360123cc6f035864c12f6`. The ZIP SHA-256 is `e1e10f8751e88ad58a7bed79b8412858b30023e4d205b2c2db0c3fa506017f7f` and the manifest SHA-256 is `3f86beee7c918a742ab697ee320a993df729d38926bdd9bba82b5366262dc912`. The report confirms the 38 unique ZIP entries, 37 payload hashes, 32 matching Git blobs, syntax and extraction checks. Its synthetic controls closed both ZNE findings. The locally implemented correction is the accepted one.
+
+The reviewer subsequently obtained the exact-head Research Runtime step logs for job `144717689790`. It observed 57 passing tests, including both new ZNE regressions, 324 GHZ compilation replays and all seven result JSON validations. This is independently inspected GitHub execution evidence. The reviewer separately ran mock authentication and mathematical and validator fixtures. Its environment lacked the pinned SDK, so it did not independently rerun the extracted Qiskit experiments. The sealed receipt retains the CI-log availability observed when it was made. [Exact-head Research Runtime CI](https://github.com/M-Gage-Plott42/qiskit-v2-guide/actions/runs/47236727264)
+
+The two local receipts share seven of nine output hashes. A field-by-field comparison of the other two retained files, mitigation and fake-target Ising, found changes only in elapsed execution, simulator execution time and parameter-binding time. Their scientific fields agree. The owner reported a successful read-only check of the explicit Open instance and separately ran ten authentication mocks in the persistent environment. The live result establishes reachability. Current quota and target availability must be refreshed for submission.
+
+The evidence supports a Linux x86-64 CPython 3.12 **offline research prerelease** tied to the sealed `94d7fb7` ZIP. Include the checksum, manifest and execution receipt plus the Bell, GHZ, mitigation and four-site Ising methods and limitations. Release notes should distinguish analytic, ideal and calibration-snapshot simulation and describe the owner-operated read-only check without private inventory. Use a distinct research prerelease tag with owner authorization. A future integration into protected main can proceed through a scoped PR at its own tested head. Physical tools and results belong to a later checkpoint.
+
+The open repository alerts checked during the assessment refer to Tornado through 6.6.0 and Soup Sieve before 4.0.0. The candidate resolves both outside the reported vulnerable ranges at Tornado 6.6.1 and Soup Sieve 4.0. The release scope remains the verified pinned Linux environment.

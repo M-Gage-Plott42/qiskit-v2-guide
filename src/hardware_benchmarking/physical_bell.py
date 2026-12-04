@@ -1,0 +1,307 @@
+"""Prepare the bounded Bell workload and recover an existing job by its private binding."""
+
+from datetime import UTC, datetime, timedelta
+from importlib.metadata import version
+from math import isfinite
+
+import numpy as np
+from qiskit import ClassicalRegister, QuantumCircuit
+from qiskit.exceptions import QiskitError
+from qiskit.quantum_info import Statevector
+from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
+
+from .bell import BIT_ORDER, EXPECTED, OPTIMIZATION_LEVEL, OUTCOMES, SHOTS, TRANSPILER_SEED, _circuits, _summarize_counts
+from .measurements import circuit_fingerprint
+from .physical_campaign import CampaignError, STAGE_LIMITS, canonical_json, instance_fingerprint, manifest_digest, ru_units
+
+
+CALIBRATION_MAX_AGE = timedelta(hours=48)
+NATIVE_ENTANGLERS = ("cx", "cz", "ecr")
+
+
+def _number(value, low, high=float("inf")) -> bool:
+    return type(value) in (int, float) and isfinite(value) and low <= value <= high
+
+
+def _edges(target) -> list[tuple[float, tuple[int, int]]]:
+    # Rank edges using one entangling operation and both readouts. This is a
+    # selection proxy for the fixed Bell workload, not a fidelity prediction.
+    measures = target["measure"] if "measure" in target.operation_names else {}
+    scores = {}
+    for name in NATIVE_ENTANGLERS:
+        if name not in target.operation_names:
+            continue
+        for qargs, gate in target[name].items():
+            if qargs is None or len(qargs) != 2:
+                continue
+            props = (gate, *(measures.get((q,)) for q in qargs))
+            if all(p is not None and _number(p.error, 0, 1) and _number(p.duration, 0) for p in props):
+                score = sum(p.error for p in props)
+                scores[qargs] = min(score, scores.get(qargs, score))
+    return sorted((score, pair) for pair, score in scores.items())
+
+
+def _backend_snapshot(backend, now: datetime, preview: bool) -> dict:
+    status = backend.status()
+    if not preview and (status.operational is not True or status.status_msg != "active"):
+        raise CampaignError("The physical backend is not currently active.")
+    cfg = backend.configuration()
+    if cfg.simulator or type(status.pending_jobs) is not int or status.pending_jobs < 0:
+        raise CampaignError("The physical backend or its queue status is unavailable.")
+    stamp = getattr(backend.properties(), "last_update_date", None)
+    if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+        raise CampaignError("The calibration timestamp is unavailable.")
+    stamp = stamp.astimezone(UTC)
+    if not preview and not timedelta(0) <= now - stamp <= CALIBRATION_MAX_AGE:
+        raise CampaignError("The backend calibration is stale or unverifiable.")
+    rep_delay = getattr(cfg, "default_rep_delay", None)
+    delay_range = getattr(cfg, "rep_delay_range", None)
+    if (not isinstance(delay_range, (list, tuple)) or len(delay_range) != 2
+            or not all(_number(delay, 0) for delay in delay_range)
+            or not _number(rep_delay, *delay_range)):
+        raise CampaignError("The repetition delay is unavailable or outside its supported range.")
+    return {
+        "backend": backend.name, "calibration_utc": stamp.isoformat(),
+        "calibration_id": getattr(backend, "calibration_id", None),
+        "rep_delay_s": rep_delay, "rep_delay_range_s": list(delay_range), "pending_jobs": status.pending_jobs,
+    }
+
+
+def _target_metadata(backend, pair: tuple, snapshot: dict) -> dict:
+    timing = {}
+    candidates = ((pair[0],), (pair[1],), pair, pair[::-1])
+    for name in sorted(backend.target.operation_names):
+        properties = backend.target[name]
+        timing[name] = [
+            {"qargs": list(qargs), "duration": props.duration, "error": props.error}
+            for qargs in candidates if (props := properties.get(qargs)) is not None
+        ]
+    identity = {
+        **{key: value for key, value in snapshot.items() if key != "pending_jobs"},
+        "pair": list(pair), "timings_and_errors": timing,
+    }
+    return {**identity, "pending_jobs": snapshot["pending_jobs"], "sha256": manifest_digest(identity)}
+
+
+def _check_measurement(circuit: QuantumCircuit, pair: tuple[int, int], name: str, target) -> None:
+    """Verify actual native operands and measurement order on a two-wire slice."""
+    reduced = QuantumCircuit(2, global_phase=circuit.global_phase)
+    wire_lookup = {physical: logical for logical, physical in enumerate(pair)}
+    measurements = []
+    if circuit.num_clbits != 2 or [register.name for register in circuit.cregs] != ["c"]:
+        raise CampaignError("The Bell circuit must have exactly the c0/c1 readout register.")
+    for item in circuit.data:
+        gate = item.operation.name
+        if gate == "barrier":
+            continue
+        physical = tuple(circuit.find_bit(qubit).index for qubit in item.qubits)
+        if any(index not in wire_lookup for index in physical) or not target.instruction_supported(
+            operation_name=gate, qargs=physical,
+        ):
+            raise CampaignError("The Bell preparation uses unexpected physical operands or instructions.")
+        logical = [wire_lookup[index] for index in physical]
+        if gate == "measure":
+            measurements.append((circuit.find_bit(item.clbits[0]).index, logical[0]))
+        else:
+            if item.clbits or any(q in logical for _, q in measurements):
+                raise CampaignError("A nonterminal or classical-controlled Bell operation was found.")
+            reduced.append(item.operation, logical)
+    if sorted(measurements) != [(0, 0), (1, 1)]:
+        raise CampaignError("The Bell classical-bit mapping differs from the approved layout.")
+    expected = [EXPECTED[name][bits] for bits in OUTCOMES]
+    if not np.allclose(Statevector.from_instruction(reduced).probabilities(), expected, atol=1e-12, rtol=0):
+        raise CampaignError("The compiled Bell distribution differs from its analytic reference.")
+
+
+def _prepare(backend, pair: tuple[int, int], target: dict) -> dict:
+    from qiskit_ibm_runtime.executor_sampler import Sampler
+    from qiskit_ibm_runtime.executor_sampler.prepare import prepare
+    from qiskit_ibm_runtime.quantum_program.params_converters import QUANTUM_PROGRAM_PARAMS_CONVERTERS
+
+    requested = {
+        "default_shots": SHOTS, "execution": {"rep_delay": target["rep_delay_s"]},
+        "dynamical_decoupling": {"enable": False},
+        "twirling": {"enable_gates": False, "enable_measure": False},
+    }
+    sampler = Sampler(mode=backend, options=requested)
+    manager = generate_preset_pass_manager(
+        optimization_level=OPTIMIZATION_LEVEL, target=backend.target, initial_layout=list(pair),
+        seed_transpiler=TRANSPILER_SEED,
+    )
+    pub_manifest, circuits = {}, []
+    for name, logical in _circuits().items():
+        logical.add_register(ClassicalRegister(2, "c"))
+        logical.measure([0, 1], [0, 1])
+        isa = manager.run(logical)
+        if isa.layout.initial_index_layout(filter_ancillas=True) != list(pair) or isa.layout.final_index_layout() != list(pair):
+            raise CampaignError("The compiler did not preserve the selected Bell layout.")
+        _check_measurement(isa, pair, name, backend.target)
+        circuits.append(isa)
+        pub_manifest[name] = {
+            "logical_sha256": circuit_fingerprint(logical), "isa_sha256": circuit_fingerprint(isa),
+            "initial_layout": list(pair), "final_layout": list(pair), "shots": SHOTS, "bit_order": BIT_ORDER,
+        }
+    program, options = prepare(circuits, sampler.options, SHOTS, add_tags=False, backend=backend)
+    # Match the pinned Sampler -> Executor encoding without calling either run() method.
+    program._semantic_role = "sampler_v2"
+    if program.shots != SHOTS or len(program.items) != 3 or any(item.size() != 1 for item in program.items):
+        raise CampaignError("The prepared Bell program is not three 256-shot configurations.")
+    for (name, pub), item in zip(pub_manifest.items(), program.items, strict=True):
+        _check_measurement(item.circuit, pair, name, backend.target)
+        duration = float(item.circuit.estimate_duration(backend.target, unit="s"))
+        if not _number(duration, 0) or duration == 0:
+            raise CampaignError("A compiled measurement duration is unavailable.")
+        pub["prepared_sha256"] = circuit_fingerprint(item.circuit)
+        pub["duration_s"] = duration
+    params = QUANTUM_PROGRAM_PARAMS_CONVERTERS["v2.0"].encoder(program, options).model_dump(mode="json")
+    nominal = 2 + SHOTS * sum(pub["duration_s"] + target["rep_delay_s"] for pub in pub_manifest.values())
+    sensitivity = 6 + SHOTS * sum(pub["duration_s"] + target["rep_delay_range_s"][1] for pub in pub_manifest.values())
+    if ru_units(str(sensitivity / 60)) > STAGE_LIMITS["bell"]:
+        raise CampaignError("The Bell pilot exceeds its modeled stage reservation.")
+    return {
+        "compiler": {"level": OPTIMIZATION_LEVEL, "seed": TRANSPILER_SEED, "fingerprint_format": "OpenQASM 3"},
+        "runtime_version": "0.51.0", "mode": "job", "observable_roles": {"bell_z": "ZZ", "bell_x": "XX", "x_q0_z": "control"},
+        "pubs": pub_manifest, "pub_order": list(pub_manifest), "expanded_executions": 768,
+        "requested_options": requested, "finalized_options": sampler.finalize_options().model_dump(mode="json"),
+        "pricing": {"nominal_seconds": nominal, "sensitivity_seconds": sensitivity,
+                    "nominal_subjobs": 1, "sensitivity_subjobs": 3, "overhead_per_subjob_s": 2,
+                    "note": "Planning scenarios use target durations and repetition delays. Actual billed RUs may differ."},
+        "payload": {"program_id": "executor", "backend": backend.name, "params": params},
+    }
+
+
+def plan_bell(backends, crn: str | None = None, *, now: datetime | None = None) -> dict:
+    """Select a calibrated pair and prepare the Bell job locally. No job is submitted."""
+    if version("qiskit-ibm-runtime") != "0.51.0":
+        raise CampaignError("Use the pinned Runtime 0.51.0 environment.")
+    preview = crn is None
+    binding = None if preview else instance_fingerprint(crn)
+    now = now or datetime.now(UTC)
+    ranked = []
+    for backend in backends:
+        if not preview:
+            if getattr(backend, "is_mock", None) is not False or getattr(backend, "_instance", None) != crn:
+                continue
+            backend.refresh()   # Authenticated, read-only target refresh.
+        try:
+            snapshot = _backend_snapshot(backend, now, preview)
+        except CampaignError:
+            continue
+        for score, pair in _edges(backend.target):
+            ranked.append((score, snapshot["pending_jobs"], backend.name, pair, backend, snapshot))
+    for score, _queue, _name, pair, backend, snapshot in sorted(ranked, key=lambda x: x[:4]):
+        try:
+            target = _target_metadata(backend, pair, snapshot)
+            compiled = _prepare(backend, pair, target)
+        except (CampaignError, QiskitError):
+            continue
+        return {
+            "manifest_version": 1, "scope": "snapshot_preview" if preview else "open_plan_candidate",
+            "stage": "bell", "experiment": "bell_phi_plus", "instance_fingerprint": binding,
+            "prepared_at": now.isoformat(), "target": target, "selection_score": score,
+            "reserve_micro_ru": STAGE_LIMITS["bell"], **compiled,
+        }
+    raise CampaignError("No calibrated Bell pair yielded a supported, priceable circuit.")
+
+
+def verified_binding(backend, crn: str, plan: dict, now: datetime) -> dict:
+    """Build a fresh binding after the read-only Open instance check."""
+    from qiskit_ibm_runtime.quantum_program.params_converters import QUANTUM_PROGRAM_PARAMS_CONVERTERS
+
+    if (getattr(backend, "is_mock", None) is not False or getattr(backend, "_instance", None) != crn
+            or backend.name != plan["target"]["backend"]):
+        raise CampaignError("The current backend is not bound to the approved Open instance.")
+    backend.refresh()
+    pair = tuple(plan["target"]["pair"])
+    metadata = _target_metadata(backend, pair, _backend_snapshot(backend, now, False))
+    if metadata["sha256"] != plan["target"]["sha256"]:
+        raise CampaignError("The target calibration or timing changed. Prepare a new manifest.")
+    compiled = _prepare(backend, pair, metadata)
+    for field in ("pubs", "compiler", "pricing", "requested_options", "finalized_options", "expanded_executions"):
+        if compiled[field] != plan[field]:
+            raise CampaignError("The fresh compilation differs from the priced workload.")
+    # QPY layout serialization can vary across equivalent compilations. Compare
+    # decoded circuit identities and every other wire input instead of QPY bytes.
+    stored = plan["payload"]
+    fresh = compiled["payload"]
+    stored_params = stored["params"]
+    fresh_params = fresh["params"]
+    stored_program = stored_params["quantum_program"]
+    fresh_program = fresh_params["quantum_program"]
+    if ({k: v for k, v in stored.items() if k != "params"} != {k: v for k, v in fresh.items() if k != "params"}
+            or stored_params["options"] != fresh_params["options"]
+            or {k: v for k, v in stored_program.items() if k != "circuits"}
+            != {k: v for k, v in fresh_program.items() if k != "circuits"}):
+        raise CampaignError("The stored Executor settings differ from the fresh compilation.")
+    codec = QUANTUM_PROGRAM_PARAMS_CONVERTERS["v2.0"]
+    program, _ = codec.decoder(codec.model.model_validate(stored_params))
+    actual = [circuit_fingerprint(item.circuit) for item in program.items]
+    if actual != [plan["pubs"][name]["prepared_sha256"] for name in plan["pub_order"]]:
+        raise CampaignError("The stored Executor circuits differ from the priced workload.")
+    return {
+        "plan": "open", "operational": True, "instance_fingerprint": instance_fingerprint(crn),
+        "backend": backend.name, "target_sha256": metadata["sha256"], "checked_at": now.isoformat(),
+        "manifest_sha256": manifest_digest(plan),
+    }
+
+
+def _bell_result(plan: dict, job) -> dict | None:
+    state = job.status()
+    if state not in ("DONE", "ERROR", "CANCELLED"):
+        return None
+    result = {
+        "source": "physical_qpu", "manifest_sha256": manifest_digest(plan),
+        "backend": plan["target"]["backend"], "calibration_utc": plan["target"]["calibration_utc"],
+        "bit_order": BIT_ORDER, "measurements": {}, "terminal_state": state,
+    }
+    if state != "DONE":
+        return {**result, "outcome": "job_failed"}
+    pubs = list(job.result())
+    if len(pubs) != len(plan["pub_order"]):
+        return {**result, "outcome": "malformed"}
+    measurements = result["measurements"]
+    for name, pub in zip(plan["pub_order"], pubs, strict=True):
+        bits = getattr(pub.data, "c", None)
+        if bits is None or bits.num_bits != 2 or bits.num_shots != SHOTS:
+            continue
+        counts = bits.get_counts()
+        if (not isinstance(counts, dict) or set(counts) - set(OUTCOMES)
+                or any(type(count) is not int or count < 0 for count in counts.values())
+                or sum(counts.values()) != SHOTS):
+            continue
+        measurements[name] = {"shots": SHOTS, "counts": {bits: counts.get(bits, 0) for bits in OUTCOMES}}
+    if len(measurements) != len(plan["pub_order"]):
+        return {**result, "outcome": "malformed"}
+    summary = _summarize_counts(measurements)
+    outcome = "control_passed" if summary["control_01_fraction"] > 0.5 else "control_failed"
+    return {**result, "summary": summary, "outcome": outcome,
+            "confidence_scope": "per_state_under_trusted_measurements_and_independent_shots"}
+
+
+def recover_bell(ledger, plan: dict, service, crn: str, dashboard_confirmed_ru=None) -> str:
+    """Lookup an existing workload after a new verified-instance check. No submission path."""
+    digest = manifest_digest(plan)
+    attempt = ledger.attempt(digest)
+    if instance_fingerprint(crn) != attempt["instance"] or service.active_instance() != crn:
+        raise CampaignError("Recovery requires the exact Open instance from the private ledger.")
+    matches = service.jobs(limit=2, backend_name=attempt["backend"], instance=crn,
+                           job_tags=[attempt["tag"]], program_id="executor", include_mocks=False)
+    if len(matches) != 1:
+        raise CampaignError("The recovery tag has no unique job. Keep the reservation open.")
+    job = matches[0]
+    if (job.instance != crn or job.backend().name != attempt["backend"] or job.primitive_id != "executor"
+            or attempt["tag"] not in job.tags or service.active_instance() != crn):
+        raise CampaignError("The existing job conflicts with the approved instance, target or tag.")
+    job_id = job.job_id()
+    ledger.record_acknowledgement(digest, job_id)
+    if canonical_json(job.inputs) != canonical_json(plan["payload"]["params"]):
+        raise CampaignError("The recovered job parameters disagree with the approved payload.")
+    if attempt["result"] is None:
+        result = _bell_result(plan, job)
+        if result is None:
+            return "waiting_for_terminal_result"
+        ledger.save_result(digest, job_id, result)
+    if dashboard_confirmed_ru is None:
+        return "result_saved_usage_pending"
+    ledger.settle(digest, job_id, job.metrics(), dashboard_confirmed_ru)
+    return "reconciled"

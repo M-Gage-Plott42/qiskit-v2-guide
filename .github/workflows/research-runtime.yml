@@ -12,6 +12,7 @@ on:
       - requirements-runtime.txt
       - research/hardware_benchmarking/**
       - scripts/check_ibm_authentication.py
+      - scripts/plan_physical_campaign.py
       - scripts/plot_ghz_results.py
       - scripts/research_records.py
       - scripts/run_bell_experiment.py
@@ -22,10 +23,12 @@ on:
       - tests/research_runtime_smoke.py
       - tests/research_mitigation_smoke.py
       - tests/research_ising_smoke.py
+      - tests/research_physical_smoke.py
       - tests/test_bell_experiment.py
       - tests/test_check_ibm_authentication.py
       - tests/test_ghz_experiment.py
       - tests/test_ising_experiment.py
+      - tests/test_physical_campaign.py
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -73,6 +76,7 @@ jobs:
           python -m unittest -v tests.test_bell_experiment tests.test_ghz_experiment
           tests.test_check_ibm_authentication tests.research_runtime_smoke tests.research_mitigation_smoke
           tests.test_ising_experiment tests.research_ising_smoke
+          tests.test_physical_campaign tests.research_physical_smoke
 
       - name: Generate and validate Bell records
         run: |

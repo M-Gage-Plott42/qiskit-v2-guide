@@ -21,8 +21,8 @@ class ReadinessError(ValueError):
     """A diagnostic that is safe to show without a traceback."""
 
 
-def check_access(token: str, instance_crn: str, service_factory) -> int:
-    """Return the count of operational physical backends scoped to that Open instance."""
+def read_open_instance(token: str, instance_crn: str, service_factory, read_data):
+    """Run a read-only callback against an explicitly verified Open instance."""
     if not token or any(character.isspace() for character in token):
         raise ReadinessError("Supply a nonempty API key without whitespace.")
     if not OPEN_INSTANCE_CRN.fullmatch(instance_crn):
@@ -46,11 +46,12 @@ def check_access(token: str, instance_crn: str, service_factory) -> int:
                 if len(entries) != 1 or entries[0].get("plan") != "open" or service.active_instance() != instance_crn:
                     raise ReadinessError(unmatched)
                 backends = service.backends(instance=instance_crn, operational=True, simulator=False, include_mocks=False)
-                if service.active_instance() != instance_crn:
-                    raise ReadinessError(unmatched)
                 if not backends:
                     raise ReadinessError("No operational physical backend was returned for this instance.")
-                return len(backends)
+                result = read_data(service, backends)
+                if service.active_instance() != instance_crn:
+                    raise ReadinessError(unmatched)
+                return result
     except ReadinessError:
         raise
     except Exception:
@@ -59,6 +60,11 @@ def check_access(token: str, instance_crn: str, service_factory) -> int:
     finally:
         logging.disable(previous_logging_disable)
     raise ReadinessError("The read-only SDK request failed. Check local connectivity and dashboard access.")
+
+
+def check_access(token: str, instance_crn: str, service_factory) -> int:
+    """Return the count of operational physical backends scoped to that Open instance."""
+    return read_open_instance(token, instance_crn, service_factory, lambda _service, backends: len(backends))
 
 
 def main() -> int:

@@ -39,13 +39,15 @@ Use open boundaries, J=h=1 in common energy units, and H = −J Σ ZᵢZᵢ₊�
 
 ## Future hardware stages
 
+The active [physical campaign plan](PHYSICAL_CAMPAIGN.md) supersedes the historical allocation below. It keeps the first Bell pilot at 768 executions and uses billed RUs for the private ledger. Only separately priced and approved manifests are eligible for a future submission.
+
 For standard QPU work, IBM documents one RU per minute and Open access of up to 10 minutes per rolling 28 days. Promotional credits require a separate opt-in. Only confirmed remaining regular allocation enters this budget. Use individual jobs in job mode. Estimate locally from the compiled measurement workload. [IBM plans and RU accounting](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-platform/plans-overview) · [IBM workload usage](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-compute/estimate-job-run-time)
 
 **How the estimates were obtained.** In Runtime 0.51.0, with service construction blocked, the local probe compiled the preceding cases for FakeManilaV2 and intercepted `Executor.run`. For each prepared QuantumProgram it counted `program.shots * sum(item.size() for item in program.items)`. This includes grouping, parameter instances, randomizations, learning circuits and folding factors represented in that program. Randomizations that split an existing shot allocation must be counted once. A program item and a service-side sub-job are different units.
 
 Model seconds as approximately **2 × sub-jobs + Σ executionsᵢ × (rep_delay + scheduled_durationᵢ)**. The nominal illustration assumes one sub-job per submitted job and 350 µs per execution (250 µs repetition delay plus 100 µs circuit time). The sensitivity case assumes two sub-jobs per job and 600 µs total per execution. Actual partitioning, folded-circuit durations, calibration work and repetition delays can exceed both. Replace these assumptions with per-circuit values and a defensible partitioning margin for the selected device. Missing timing or expansion makes that stage ineligible. [IBM estimation method](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-compute/estimate-job-run-time)
 
-| Stage | Work priced by the local client | Jobs | Executions | Nominal / sensitivity seconds | Stage allocation |
+| Stage | Historical workload priced by the local client | Jobs | Executions | Nominal / sensitivity seconds | Prior allocation |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Pilot | Bell Z and X plus X-on-q0 in Z, 256 shots per setting | 1 | 768 | 2.27 / 4.46 | 15 s |
 | Characterization | Widths 2, 3, 5 × two bases × 1,024 | 1 | 6,144 | 4.15 / 7.69 | 60 s |
@@ -56,7 +58,7 @@ Model seconds as approximately **2 × sub-jobs + Σ executionsᵢ × (rep_delay 
 
 The prospective pilot is Sampler-only and includes the asymmetric bit-order control. Any physical Estimator evaluation needs its own accounting for measurement groups, expanded executions and job overhead. The characterization and later rows price only the specified physical workloads. The larger local control matrix and compilation sweep consume local compute.
 
-The 360 s allocation leaves 240 s in reserve when 600 s are available. The scenario prices one block per listed arm and a limited replication, with nominally equal configuration shots. Additional independent blocks, a matched-total-cost comparison, optional DD and extra layouts each need an explicit incremental estimate. The first block may support only descriptive conclusions. Run all compiler-level sweeps locally. Shrink or drop optional arms if a conservative bound exceeds its allocation. Reprice after each stage. Enforce available spend as the smaller of unused campaign allocation and confirmed remaining quota minus the reserve and outstanding reservations, floored at zero.
+The earlier 360 s allocation used one block per listed arm and a limited replication. Its 240 s reserve was specific to that planning version. Additional independent blocks, a matched-total-cost comparison, optional DD and extra layouts each need an explicit incremental estimate. Run the full compiler sweep locally. Shrink or drop optional arms if current pricing exceeds the approved allocation. Reprice after each stage.
 
 ### Submission and interruption handling
 

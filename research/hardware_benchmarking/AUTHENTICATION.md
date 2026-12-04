@@ -1,6 +1,6 @@
 # Read-only IBM Quantum access check
 
-The account owner reports dashboard-level Open Plan readiness. The local demo and its tests use simulators. The optional manual check verifies read-only SDK access to one explicit instance. Its network path remains untested with live credentials.
+The account owner completed the optional manual check against an explicit Open instance and reported successful read-only SDK access. The independent reviewer inspected the sanitized terminal result as reported in the handoff. The offline demo and its tests use simulators and mocks. A future submission requires a fresh binding and quota check.
 
 ## Recovery and private entry
 
@@ -18,7 +18,7 @@ The check uses the repository's pinned Runtime 0.51.0 and explicitly scopes disc
 
 ## Quota and later pilot approval
 
-Immediately before a separately authorized launch, re-open **Instances** and **Workloads** for the verified Open instance. Recheck the regular rolling allocation, usage, remaining quota and pending workloads. Record the timestamp and units privately. For standard QPU compute, 1 RU equals 60 QPU seconds. If 10.00 regular RUs remain, the plan retains a 360-second campaign ceiling and a 240-second reserve. If less remains, use the prospective protocol's more conservative allowance and stop if a fresh reading or pending reservation is unresolved. Confirm target availability and recalibrate the workload cost from current target timing. [IBM Open Plan and resource units](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-platform/plans-overview) · [Pilot quotas and submission gates](EXPERIMENT_PROTOCOL.md#future-hardware-stages)
+Immediately before a separately authorized launch, re-open **Instances** and **Workloads** for the verified Open instance. Recheck the regular rolling allocation, usage, remaining quota and pending workloads. Record the timestamp and units privately. The campaign ceiling is at most 10 regular RUs with a temporary 0.50 RU reserve. Price standard QPU work using the published timing model, then reconcile usage using final billed RUs. Stop if a fresh reading or pending reservation is unresolved. [IBM Open Plan and resource units](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-platform/plans-overview) · [Campaign stages and gates](PHYSICAL_CAMPAIGN.md)
 
 Read-only success verifies current SDK access and candidate backend visibility. A physical pilot still requires explicit owner approval linked to the verified instance, selected backend, manifest digest and estimated ceiling, plus the submission, deduplication, transport and accounting controls in the protocol. Store any future private ledger outside the checkout and restrict its permissions to the account owner.
 
