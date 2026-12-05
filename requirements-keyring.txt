@@ -1,0 +1,4 @@
+# Optional GNOME Secret Service support for the owner-operated Bell commands.
+-c constraints-ci.txt
+SecretStorage==3.5.0
+jeepney==0.9.0

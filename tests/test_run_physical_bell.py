@@ -28,7 +28,7 @@ class OperatorTests(unittest.TestCase):
 
     def run_cli(self, operation, *flags, inputs=(), tty=True):
         args = ["run_physical_bell", operation, "--manifest", self.manifest]
-        if operation != "recover":
+        if operation in ("inspect", "submit"):
             args.extend(["--proposal", self.proposal])
         args.extend(flags)
         backend = Mock()
@@ -74,6 +74,42 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("expected digest", output)
         for action in (credentials, reader, dispatch):
             action.assert_not_called()
+
+    def test_enrollment_requests_hidden_credentials_without_cloud_or_ledger(self):
+        with patch.object(cli, "enroll_credentials") as enroll:
+            code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("enroll-keyring")
+        self.assertEqual(code, 0)
+        credentials.assert_called_once_with(self.plan)
+        enroll.assert_called_once_with(self.plan, "synthetic-key", CRN)
+        self.assertIn("Saved the credential pair", output)
+        self.assertNotIn("synthetic-key", output)
+        self.assertFalse((self.directory / "campaign.sqlite3").exists())
+        for action in (iam, reader, dispatch):
+            action.assert_not_called()
+
+    def test_keyring_mode_uses_the_saved_pair_without_hidden_prompts(self):
+        with (
+            patch.object(cli, "getpass", side_effect=AssertionError("unexpected prompt")),
+            patch.object(cli, "saved_credentials", return_value=("synthetic-key", CRN)) as saved,
+        ):
+            self.assertEqual(cli._credentials(self.plan, use_keyring=True), ("synthetic-key", CRN))
+        saved.assert_called_once_with(self.plan)
+
+    def test_keyring_submission_still_needs_the_exact_confirmation(self):
+        code, _output, credentials, iam, reader, _verify, dispatch = self.run_cli(
+            "submit", "--keyring", inputs=("10.00", "SUBMIT wrong-proposal"),
+        )
+        self.assertEqual(code, 1)
+        for action in (credentials, iam, reader, dispatch):
+            action.assert_not_called()
+
+    def test_exact_confirmation_allows_keyring_retrieval(self):
+        code, _output, credentials, _iam, _reader, _verify, dispatch = self.run_cli(
+            "submit", "--keyring", inputs=("10.00", f"SUBMIT {self.proposal}"),
+        )
+        self.assertEqual(code, 0)
+        credentials.assert_called_once_with(self.plan, use_keyring=True)
+        dispatch.assert_called_once()
 
     def test_noninteractive_submit_refuses_and_does_not_load_credentials(self):
         code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("submit", tty=False)

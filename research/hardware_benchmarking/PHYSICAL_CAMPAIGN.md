@@ -16,6 +16,18 @@ The private directory defaults to `~/.local/state/qiskit-hardware-research` and 
 
 The current pilot is three settings in one job. Bell Z, Bell X and the X-on-q0 control each use 256 shots, for 768 expanded executions. Price the actual compiled measurement durations and default repetition delay. The nominal illustration assumes one sub-job, and the sensitivity illustration uses three sub-jobs and the top of the supported delay range. Both use approximately two seconds of overhead per sub-job. The private budget holds the full 15-second stage allocation for the pilot. The estimates are planning evidence. IBM determines service partitioning and actual billed usage. [Workload estimation](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-compute/estimate-job-run-time)
 
+### Optional GNOME Keyring
+
+Use a private GNOME desktop terminal with a password-protected, unlocked default keyring. In the pinned research environment, install the optional Secret Service support once. Set `manifest` to the full digest from a previously priced Open-instance Bell JSON filename. Its calibration may be expired because enrollment only uses its instance binding.
+
+```bash
+python -m pip install -r requirements-keyring.txt
+python -m scripts.run_physical_bell enroll-keyring --manifest "$manifest"
+python -m scripts.plan_physical_campaign --discover --keyring-manifest "$manifest"
+```
+
+Enrollment takes the key and CRN at hidden prompts and stores both in one Secret Service item. It performs no IBM calls. Discovery refreshes the target and writes a fresh manifest and proposal. Update both digest variables from that output. Add `--keyring` to the `submit` and `recover` commands below to use the stored pair. Retrieval checks the CRN against the selected manifest. Missing, ambiguous or locked entries stop the command. The exact `SUBMIT` confirmation and all submission gates still apply. [Secret Service specification](https://specifications.freedesktop.org/secret-service/latest/)
+
 ## Proposed campaign and approval scope
 
 Plan against at most 10 regular RUs, subject to a fresh owner-observed quota check. For standard QPU work the time illustrations use one RU per minute. The ledger reserves and reconciles billed RUs in integer millionths. [Open Plan details](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-platform/plans-overview) · [IBM RU fields](https://quantum.cloud.ibm.com/docs/en/guides/migrate-to-resource-units)
@@ -84,3 +96,5 @@ The existing pinned Runtime environment passed dependency verification. The focu
 The bundled FakeManilaV2 preview contained 768 executions and priced at 2.1963 seconds nominal and 6.3883 seconds in the sensitivity scenario. Those are fake-target estimates, with no current physical target or quota claim. The Research Runtime workflow commands passed 70 tests locally, including all 324 GHZ compiler replays. The classroom validator passed 278 tests and 13 fresh-kernel notebooks. Bash smoke, Ruff and the configured hooks passed. The owner-operated read-only authentication described in the acceptance record is a separate observation.
 
 The operator CLI follow-up passed 23 focused tests, including exact confirmation, a noninteractive refusal, pending-workload refusal, duplicate prevention, and read-only recovery. The local Research Runtime workflow commands passed 80 tests and all 324 GHZ compiler replays. The classroom validator passed 288 tests and 13 fresh-kernel notebooks. The owner’s saved manifest and proposal passed offline inspection. Live submission and billed usage remain untested by these checks.
+
+The keyring follow-up passed mocked enrollment, retrieval, lock and identity checks. The local Research Runtime workflow commands passed 93 tests, including 324 GHZ compiler replays. The classroom validator passed 300 tests and 13 fresh-kernel notebooks. Bash smoke and lint passed. The stale Bell quote was rejected before any private ledger attempt. Reprice against current calibration before approving the replacement manifest.

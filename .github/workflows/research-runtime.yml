@@ -9,6 +9,7 @@ on:
       - .github/workflows/research-runtime.yml
       - constraints-ci.txt
       - requirements.txt
+      - requirements-keyring.txt
       - requirements-runtime.txt
       - research/hardware_benchmarking/**
       - scripts/check_ibm_authentication.py
@@ -30,6 +31,7 @@ on:
       - tests/test_ghz_experiment.py
       - tests/test_ising_experiment.py
       - tests/test_physical_campaign.py
+      - tests/test_physical_keyring.py
       - tests/test_run_physical_bell.py
 
 concurrency:
@@ -70,7 +72,7 @@ jobs:
       - name: Install and verify pinned Runtime dependencies
         run: |
           python -m pip install --upgrade pip==26.2.2
-          python -m pip install -r requirements-runtime.txt
+          python -m pip install -r requirements-runtime.txt -r requirements-keyring.txt
           python -m pip check
 
       - name: Run offline research and mocked authentication tests
@@ -79,7 +81,7 @@ jobs:
           tests.test_check_ibm_authentication tests.research_runtime_smoke tests.research_mitigation_smoke
           tests.test_ising_experiment tests.research_ising_smoke
           tests.test_physical_campaign tests.research_physical_smoke
-          tests.test_run_physical_bell
+          tests.test_run_physical_bell tests.test_physical_keyring
 
       - name: Generate and validate Bell records
         run: |

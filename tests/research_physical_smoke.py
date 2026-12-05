@@ -12,6 +12,7 @@ from pathlib import Path
 from qiskit_ibm_runtime import QiskitRuntimeService
 from qiskit_ibm_runtime.fake_provider import FakeManilaV2
 
+from scripts import plan_physical_campaign as planner
 from src.hardware_benchmarking.physical_bell import plan_bell, recover_bell, verified_binding
 from src.hardware_benchmarking.physical_campaign import (
     CampaignError, CampaignLedger, approval_proposal, instance_fingerprint, manifest_digest,
@@ -48,6 +49,17 @@ class PhysicalBellTests(unittest.TestCase):
         scratch = TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.ledger = CampaignLedger(Path(scratch.name))
+
+    def test_read_only_discovery_reuses_the_explicit_saved_pair(self):
+        old = plan_bell([SyntheticBoundTarget()], CRN, now=NOW)
+        with (
+            patch.object(planner, "getpass", side_effect=AssertionError("unexpected prompt")),
+            patch.object(planner, "saved_credentials", return_value=("synthetic-key", CRN)) as saved,
+            patch.object(planner, "read_open_instance", return_value=old) as inspect,
+        ):
+            self.assertIs(planner._discover(old), old)
+        saved.assert_called_once_with(old)
+        self.assertEqual(inspect.call_args.args[:2], ("synthetic-key", CRN))
 
     def test_preview_is_priceable_but_cannot_be_approved(self):
         preview = plan_bell([FakeManilaV2()], now=NOW)

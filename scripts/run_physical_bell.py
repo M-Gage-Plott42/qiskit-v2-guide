@@ -22,25 +22,23 @@ from src.hardware_benchmarking.physical_campaign import (
     MICRO_RU,
     approval_proposal,
     dispatch_approved_bell,
-    instance_fingerprint,
     load_manifest,
     ru_units,
 )
+from src.hardware_benchmarking.physical_keyring import enroll_credentials, saved_credentials, validate_credentials
 
 
 STATE_DIRECTORY = Path.home() / ".local/state/qiskit-hardware-research"
 
 
-def _credentials(plan: dict) -> tuple[str, str]:
+def _credentials(plan: dict, *, use_keyring: bool = False) -> tuple[str, str]:
+    if use_keyring:
+        return saved_credentials(plan)
     with warnings.catch_warnings():
         warnings.simplefilter("error", GetPassWarning)
         key = getpass("IBM Quantum API key (hidden): ")
         crn = getpass("Exact Open instance CRN (hidden): ")
-    if not key or any(character.isspace() for character in key):
-        raise CampaignError("Supply a nonempty API key without whitespace.")
-    if instance_fingerprint(crn) != plan["instance_fingerprint"]:
-        raise CampaignError("The supplied CRN differs from the priced Open instance.")
-    return key, crn
+    return validate_credentials(plan, key, crn)
 
 
 def _iam_token(key: str) -> str:
@@ -105,7 +103,7 @@ def _submit(args, plan, proposal, ledger) -> None:
     print("This approves one physical Bell job after the fresh Open, target and pending-workload checks.")
     if input(f"Type {phrase} to authorize: ").strip() != phrase:
         raise CampaignError("The exact Bell authorization was not entered.")
-    key, crn = _credentials(plan)
+    key, crn = _credentials(plan, use_keyring=args.keyring)
 
     def recheck(service, backends):
         matches = [backend for backend in backends if backend.name == plan["target"]["backend"]]
@@ -134,7 +132,7 @@ def _submit(args, plan, proposal, ledger) -> None:
 
 def _recover(args, plan, ledger) -> None:
     attempt = ledger.attempt(args.manifest)
-    key, crn = _credentials(plan)
+    key, crn = _credentials(plan, use_keyring=args.keyring)
     charge = None
     if args.reconcile:
         job_id = attempt["job_id"]
@@ -175,13 +173,15 @@ def _recover(args, plan, ledger) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("inspect", "submit", "recover"):
+    for command in ("inspect", "enroll-keyring", "submit", "recover"):
         sub = commands.add_parser(command)
         sub.add_argument("--manifest", required=True, help="full SHA-256 from the private manifest filename")
         if command in ("inspect", "submit"):
             sub.add_argument("--proposal", required=True, help="full SHA-256 from the private Bell-only proposal")
-        else:
+        if command == "recover":
             sub.add_argument("--reconcile", action="store_true", help="confirm the dashboard charge for the recovered job")
+        if command in ("submit", "recover"):
+            sub.add_argument("--keyring", action="store_true", help="read the exact Open instance from GNOME Keyring")
     args = parser.parse_args()
     if args.command != "inspect" and (not sys.stdin.isatty() or not sys.stdout.isatty()):
         parser.exit(1, "Use a private interactive terminal for authenticated commands.\n")
@@ -193,6 +193,10 @@ def main() -> int:
                 raise CampaignError("The proposal does not bind exactly this Bell manifest and reservation.")
         if args.command == "inspect":
             _describe(plan, args.manifest, args.proposal)
+            return 0
+        if args.command == "enroll-keyring":
+            enroll_credentials(plan, *_credentials(plan))
+            print("Saved the credential pair for this Open instance in GNOME Keyring.")
             return 0
         if version("qiskit-ibm-runtime") != RUNTIME_VERSION:
             raise CampaignError("Use the pinned research Runtime environment.")
