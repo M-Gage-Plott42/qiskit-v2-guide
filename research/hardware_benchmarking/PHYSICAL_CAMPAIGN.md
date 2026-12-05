@@ -1,5 +1,13 @@
 # Staged physical research campaign
 
+## Current Bell incident status
+
+The pilot attempted from `5552069` reached the dispatch boundary without a usable acknowledgement. That version retained the private reservation and tag. The original HTTP outcome is unavailable. The **0.25 RU reservation remains open in the local ledger**. Job admission, execution, and billed usage are unconfirmed. Preserve the original private files and do not resubmit.
+
+The operator's SDK recovery lookup and exact-tag dashboard search found no visible match. A subsequent time-window diagnostic verified the Open instance through the SDK and then attempted five direct REST reads. The instance, jobs, workloads, tags, and instance usage endpoints all returned HTTP 403. The receipts contained no recognized IBM error code or correlation header. Both listings were incomplete, so the reported zero candidate count reflects the denied reads. The component that returned the 403s and the original submission outcome remain unknown.
+
+The next step is to ask IBM support whether the original request created a job or consumed RUs. Share the approximate attempt time and correlation tag only through the private support channel. If IBM finds a job, verify its identity before reconciling final usage. If IBM confirms that the request created no workload and consumed no RUs, retain that evidence for a separately approved nonadmission closure. [IBM Quantum support](https://quantum.cloud.ibm.com/docs/en/guides/support)
+
 ## Read-only planning
 
 The owner previously verified read-only access to the explicit Open instance. The latest observed authentication confirmed backend visibility. It did not refresh billing quota. Use the pinned Runtime 0.51.0 environment and the same hidden-prompt authentication procedure for current planning.
@@ -26,7 +34,7 @@ python -m scripts.run_physical_bell enroll-keyring --manifest "$manifest"
 python -m scripts.plan_physical_campaign --discover --keyring-manifest "$manifest"
 ```
 
-Enrollment takes the key and CRN at hidden prompts and stores both in one Secret Service item. It performs no IBM calls. Discovery refreshes the target and writes a fresh manifest and proposal. Update both digest variables from that output. Add `--keyring` to the `submit` and `recover` commands below to use the stored pair. Retrieval checks the CRN against the selected manifest. Missing, ambiguous or locked entries stop the command. The exact `SUBMIT` confirmation and all submission gates still apply. [Secret Service specification](https://specifications.freedesktop.org/secret-service/latest/)
+Enrollment takes the key and CRN at hidden prompts and stores both in one Secret Service item. It performs no IBM calls. Discovery refreshes the target and writes a fresh manifest and proposal. Update both digest variables from that output. Add `--keyring` to `submit`, `recover`, or `diagnose` to use the stored pair. Retrieval checks the CRN against the selected manifest. Missing, ambiguous or locked entries stop the command. The exact `SUBMIT` confirmation and all submission gates still apply. [Secret Service specification](https://specifications.freedesktop.org/secret-service/latest/)
 
 ## Proposed campaign and approval scope
 
@@ -43,7 +51,7 @@ The base designs total 158,464 executions. The earlier 38-job illustrations give
 
 ## Execution boundary and recovery
 
-The IBM dashboard shows available quota and workload status. The repository's owner-operated terminal command submits the Bell job. Its dispatch and recovery paths have local wire and mock validation. The first operator-run pilot supplies live IBM POST, result, and billed-usage evidence.
+The IBM dashboard shows available quota and workload status. The repository's owner-operated terminal command submits the Bell job. Its dispatch and recovery paths have local wire and mock validation. A recovered physical pilot is needed to verify IBM admission, results, and billed usage.
 
 ### 1. Inspect the priced Bell workload
 
@@ -71,7 +79,7 @@ Enter the fresh RU reading, then type the exact `SUBMIT <full proposal digest>` 
 
 The quota observation and binding must be within five minutes of dispatch. Recompilation compares the prepared circuit identities, settings and timing to the priced manifest. The SDK check covers pending workloads on the Open instance.
 
-The SQLite ledger uses an exclusive transaction and a unique manifest key to write a reservation and correlation tag before the single job POST. The transport uses a direct TLS connection to the versioned IBM endpoint with an explicit temporary bearer token and instance CRN. It follows neither retries nor redirects. The returned ID is persisted before any status or result reads. A tag supports lookup and is not a server-side idempotency key. [Job REST contract](https://quantum.cloud.ibm.com/docs/en/api/qiskit-runtime-rest/tags/jobs)
+The SQLite ledger uses an immediate transaction and a unique manifest key to write a reservation, UTC time and correlation tag before the single job POST. The transport uses direct TLS, an explicit temporary bearer token, the exact instance CRN and API version 2026-04-15. The connection and send timeout is 30 seconds. The response timeout is 900 seconds, aligned with pinned Runtime 0.51.0. There is one POST with no retry or redirect. A returned ID is recorded as a candidate. An optional SDK calibration ID is carried when it is part of the priced target and approved payload. The tag correlates the attempt with a later lookup. [Job REST contract](https://quantum.cloud.ibm.com/docs/en/api/qiskit-runtime-rest/tags/jobs)
 
 ### 3. Recover, then reconcile the billed charge
 
@@ -84,7 +92,7 @@ python -m scripts.run_physical_bell recover --keyring --manifest "$manifest"
 
 Omit `--keyring` to enter the credential pair at hidden prompts. `status` uses only the local ledger. It can report a saved HTTP status and the phase that failed. Records from earlier versions may lack that evidence. Add `--show-private-tag` to `status` in a private terminal if you need the correlation tag for a workload lookup.
 
-`recover` searches the exact Open instance for the saved tag, including workloads on unavailable targets. It requires one match and verifies the target, Executor program and approved parameters before decoding. A missing or ambiguous match keeps the reservation open. The workload could have been accepted even if it is absent from the first listing. Do not repeat `submit` or replace the reserved manifest. Use the full **Workloads** page for the same instance to check for the tagged attempt. If it is running, run `recover` after it reaches a terminal state. Keep the tag and job ID private. Bell postprocessing preserves valid counts when the asymmetry control fails and records malformed output separately.
+`recover` searches the exact Open instance by tag and can read previously observed job IDs directly on that instance. It verifies the instance, tag, target, Executor program and approved parameters before binding the job ID. If QPY bytes differ, it requires identical wire settings outside the circuit encoding and compares the decoded circuit fingerprints and layouts. Conflicting candidates remain in the evidence. A missing or ambiguous match keeps the reservation open. Do not repeat `submit` or replace the reserved manifest. If the workload is running, run `recover` after it reaches a terminal state. Keep the tag and job IDs private.
 
 After recovering the terminal result and locating its final dashboard charge, run:
 
@@ -92,7 +100,19 @@ After recovering the terminal result and locating its final dashboard charge, ru
 python -m scripts.run_physical_bell recover --manifest "$manifest" --reconcile
 ```
 
-Enter the full private job ID and the billed RU value exactly as shown. The ledger records the final API charge, checking agreement at the dashboard's displayed precision. A pending zero retains the reservation. An overrun, malformed result or failed critical control stops further execution. Keep the ledger outside the checkout. [IBM Workloads and monitoring](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-compute/monitor-job) · [IBM usage migration](https://quantum.cloud.ibm.com/docs/en/guides/migrate-to-resource-units)
+Enter the full private job ID and the billed RU value exactly as shown. The ledger records the final API charge, checking agreement at the dashboard's displayed precision. A pending zero retains the reservation. Terminal failures and malformed or unavailable results can be billed separately and remain failed scientific prerequisites. An overrun or failed control stops progression. Keep the ledger outside the checkout. [IBM Workloads and monitoring](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-compute/monitor-job) · [IBM usage migration](https://quantum.cloud.ibm.com/docs/en/guides/migrate-to-resource-units)
+
+### 4. Collect read-only evidence for an unresolved attempt
+
+```bash
+python -m scripts.run_physical_bell diagnose --keyring --manifest "$manifest"
+```
+
+For an older reservation without a timestamp, enter the approximate **original** attempt time with its time-zone offset. The command looks one hour on either side. It verifies the exact Open instance and queries the instance, job and workload listings, tags, and aggregate usage. It initially queries job and workload pages by time alone. It queries details and metrics only for candidates. The result is an owner-only report with response digests, selected fields, and coverage limits. It omits credentials, raw job parameters, and freeform service text. The diagnostic uses a separate IAM token exchange and GET requests for Quantum resources. It leaves the campaign ledger intact. [Job endpoints](https://quantum.cloud.ibm.com/docs/en/api/qiskit-runtime-rest/tags/jobs) · [Workload endpoints](https://quantum.cloud.ibm.com/docs/en/api/qiskit-runtime-rest/tags/workloads)
+
+Empty listings and aggregate instance usage do not establish nonadmission. If the account already routed audit events before the attempt, look for `quantum-computing.job.create` around the original time in IBM Cloud Logs. If that evidence is unavailable or inconclusive, ask IBM support to trace the private tag and confirm whether a job was created or RUs were consumed. [IBM audit events](https://eu-de.quantum.cloud.ibm.com/docs/en/guides/observability-runtime-rest) · [IBM support](https://quantum.cloud.ibm.com/docs/en/guides/support)
+
+The separate `close-not-admitted` command requires an owner-reviewed, content-addressed private record of authoritative IBM confirmation and explicit approval of its digest. The record must bind the original manifest, instance fingerprint and tag to an IBM support response or audit event confirming no workload and no usage. The command retains the original attempt and records `not_admitted` without creating a job, result or charge. This disposition never satisfies a Bell prerequisite and never reopens the same manifest for dispatch.
 
 ## Local checkpoint evidence
 
@@ -102,4 +122,6 @@ The bundled FakeManilaV2 preview contained 768 executions and priced at 2.1963 s
 
 The operator CLI follow-up passed 23 focused tests, including exact confirmation, a noninteractive refusal, pending-workload refusal, duplicate prevention, and read-only recovery. The local Research Runtime workflow commands passed 80 tests and all 324 GHZ compiler replays. The classroom validator passed 288 tests and 13 fresh-kernel notebooks. The owner’s saved manifest and proposal passed offline inspection. Live submission and billed usage remain untested by these checks.
 
-The keyring follow-up passed mocked enrollment, retrieval, lock and identity checks. The local Research Runtime workflow commands passed 93 tests, including 324 GHZ compiler replays. The classroom validator passed 300 tests and 13 fresh-kernel notebooks. Bash smoke and lint passed. The stale Bell quote was rejected before any private ledger attempt. Reprice against current calibration before approving the replacement manifest.
+The keyring follow-up passed mocked enrollment, retrieval, lock and identity checks. The local Research Runtime workflow commands passed 93 tests, including 324 GHZ compiler replays. The classroom validator passed 300 tests and 13 fresh-kernel notebooks. Bash smoke and lint passed. The stale Bell quote was rejected before reservation. That preflight rejection preceded the unresolved dispatch described above.
+
+The incident reconciliation independently reproduced two failure paths offline. The original `5552069` transport produced the same acknowledgement error for an HTTP rejection and an unexpected success. At `84cdd98`, a tagged candidate with an incorrect target or payload could prevent binding a later valid candidate. The follow-up tests verify candidate separation, instance-scoped recovery, GET-only diagnostics, and evidence-gated closure. A captured pinned SDK request verifies the job route, headers, settings, and decoded circuits, including the optional calibration ID and default log level. Local Research Runtime validation passed 107 tests and 324 GHZ circuit replays. Classroom validation passed 311 tests and 13 fresh-kernel notebooks. Ruff, Bash smoke and pre-commit passed. Live admission, scientific results, and final billed usage remain unverified.

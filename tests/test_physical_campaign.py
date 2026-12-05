@@ -109,7 +109,11 @@ class CampaignTests(unittest.TestCase):
         with patch.object(campaign, "post_job_once", side_effect=post) as transport:
             row = campaign.dispatch_approved_bell(self.ledger, self.plan, self.proposal, self.approval,
                                                   self.binding, self.quota, CRN, "synthetic-token", NOW)
-        self.assertEqual(row["job_id"], "synthetic-job")
+        self.assertEqual(row["id"], "synthetic-job")
+        observed = self.ledger.attempt(digest)
+        self.assertIsNone(observed["job_id"])
+        self.assertEqual(observed["candidates"], [{"job_id": "synthetic-job", "source": "dispatch"}])
+        self.assertEqual(observed["diagnostic"]["attempted_at"], NOW.isoformat())
         self.assertEqual(transport.call_count, 1)
 
     def test_lost_acknowledgement_keeps_budget_reserved_and_never_resends(self):
@@ -124,7 +128,8 @@ class CampaignTests(unittest.TestCase):
         post.assert_called_once()
         row = campaign.read_attempt_status(self.directory, campaign.manifest_digest(self.plan))
         self.assertIsNone(row["usage"])
-        self.assertEqual(row["diagnostic"], {"phase": "http_status", "http_status": 503})
+        self.assertEqual(row["diagnostic"]["phase"], "http_status")
+        self.assertEqual(row["diagnostic"]["http_status"], 503)
         self.assertNotIn(b"sensitive upstream text", self.ledger.path.read_bytes())
 
     def test_unexpected_success_status_preserves_job_id_for_recovery(self):
@@ -135,8 +140,10 @@ class CampaignTests(unittest.TestCase):
                                                 self.binding, self.quota, CRN, "synthetic-token", NOW)
         post.assert_called_once()
         row = campaign.read_attempt_status(self.directory, campaign.manifest_digest(self.plan))
-        self.assertEqual(row["job_id"], "synthetic-job")
-        self.assertEqual(row["diagnostic"], {"phase": "uncertain_acceptance", "http_status": 202})
+        self.assertIsNone(row["job_id"])
+        self.assertEqual(row["candidates"], [{"job_id": "synthetic-job", "source": "dispatch"}])
+        self.assertEqual(row["diagnostic"]["phase"], "uncertain_acceptance")
+        self.assertEqual(row["diagnostic"]["http_status"], 202)
         self.assertIsNone(row["usage"])
 
     def test_status_reads_legacy_ledger_without_migrating_it(self):
@@ -164,7 +171,7 @@ class CampaignTests(unittest.TestCase):
     def test_pending_zero_disagreement_and_overrun_remain_conservative(self):
         row = self.reserve()
         digest = row["manifest"]
-        self.ledger.record_acknowledgement(digest, "mock-id")
+        self.ledger.bind_verified_job(digest, "mock-id")
         self.ledger.save_result(digest, "mock-id", {
             "source": "physical_qpu", "manifest_sha256": digest, "outcome": "control_passed",
         })
@@ -199,8 +206,61 @@ class CampaignTests(unittest.TestCase):
             self.ledger.reserve(ghz, proposal, campaign.manifest_digest(proposal),
                                 dict(self.binding, manifest_sha256=campaign.manifest_digest(ghz)), self.quota, NOW)
 
+    def test_evidence_backed_nonadmission_keeps_the_attempt_and_does_not_unlock_ghz(self):
+        row = self.reserve()
+        digest = row["manifest"]
+        evidence = {
+            "manifest_sha256": digest, "instance_fingerprint": row["instance"], "tag": row["tag"],
+            "source": "ibm_support", "reference": "synthetic reviewed confirmation",
+            "disposition": "no_workload_and_no_usage",
+        }
+        for invalid in (dict(evidence, source="empty_listing"), dict(evidence, tag="wrong-tag")):
+            with self.assertRaises(campaign.CampaignError):
+                self.ledger.close_not_admitted(digest, invalid, campaign.manifest_digest(invalid), NOW)
+        with self.assertRaises(campaign.CampaignError):
+            self.ledger.close_not_admitted(digest, evidence, "", NOW)
+        self.assertIsNone(self.ledger.attempt(digest)["disposition"])
+        self.ledger.close_not_admitted(digest, evidence, campaign.manifest_digest(evidence), NOW)
+        closed = self.ledger.attempt(digest)
+        self.assertEqual(closed["disposition"], "not_admitted")
+        self.assertEqual(closed["tag"], row["tag"])
+        for key in ("job_id", "usage", "result"):
+            self.assertIsNone(closed[key])
+        with self.assertRaisesRegex(campaign.CampaignError, "already has an attempt"):
+            self.reserve()
+        ghz = dict(self.plan, stage="ghz")
+        proposal = campaign.approval_proposal([ghz])
+        with self.assertRaisesRegex(campaign.CampaignError, "prerequisite"):
+            self.ledger.reserve(ghz, proposal, campaign.manifest_digest(proposal),
+                                dict(self.binding, manifest_sha256=campaign.manifest_digest(ghz)), self.quota, NOW)
+        replacement = dict(self.plan, separately_proposed=True)
+        proposal = campaign.approval_proposal([replacement])
+        allowed = self.ledger.reserve(replacement, proposal, campaign.manifest_digest(proposal),
+                                      dict(self.binding, manifest_sha256=campaign.manifest_digest(replacement)),
+                                      self.quota, NOW)
+        self.assertNotEqual(allowed["manifest"], digest)
+
 
 class TransportTests(unittest.TestCase):
+    def test_http_error_records_only_allowed_response_metadata(self):
+        from unittest.mock import Mock
+
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 403
+        response.getheader.side_effect = lambda key: {"x-request-id": "fixture-trace"}.get(key)
+        response.read.return_value = (
+            b'{"error":{"code":"4317","message":"private text"},"errors":[{"code":4317}],"secret":"fixture-secret"}'
+        )
+        with patch.object(campaign.http.client, "HTTPSConnection", return_value=connection):
+            with self.assertRaises(campaign.AcknowledgementUnknown) as error:
+                campaign.post_job_once({"backend": "test-device"}, "synthetic-token", CRN)
+        self.assertEqual(error.exception.http_status, 403)
+        self.assertEqual(error.exception.metadata, {"correlation_ids": {"x-request-id": "fixture-trace"},
+                                                    "error_codes": [4317]})
+        connection.request.assert_called_once()
+        connection.sock.settimeout.assert_called_once_with(900)
+
     def test_single_http_request_for_redirect_server_error_and_lost_acknowledgement(self):
         for response, phase, status in (
             (b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://not-used\r\nContent-Length: 0\r\n\r\n",

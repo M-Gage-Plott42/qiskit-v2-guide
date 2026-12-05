@@ -25,8 +25,11 @@ FRESHNESS = timedelta(minutes=5)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DIGEST_PATTERN = re.compile("[0-9a-f]{64}")
 ID_PATTERN = re.compile("[A-Za-z0-9_-]{1,128}")
+CORRELATION_HEADERS = ("x-request-id", "x-correlation-id", "x-global-transaction-id", "transaction-id")
+SUBMISSION_RESPONSE_TIMEOUT = 900
 OPEN_CRN = re.compile(r"crn:v1:bluemix:public:quantum-computing:us-east:a/[0-9a-f]{32}:[A-Za-z0-9-]+::")
 DISPATCH_PHASES = {
+    "acknowledged": "HTTP acknowledgement with a candidate job ID",
     "connection_or_send": "connection or request send",
     "response_headers": "response headers",
     "response_body": "response body",
@@ -43,10 +46,32 @@ class CampaignError(ValueError):
 class AcknowledgementUnknown(CampaignError):
     """An attempt might have been accepted. Lookup only by the persisted tag."""
 
-    def __init__(self, message, phase=None, http_status=None):
+    def __init__(self, message, phase=None, http_status=None, *, metadata=None):
         super().__init__(message)
         self.phase = phase
         self.http_status = http_status
+        self.metadata = metadata or {}
+
+
+def response_metadata(response, document=None) -> dict:
+    """Retain documented numeric error codes and bounded response identifiers."""
+    document = document if isinstance(document, dict) else {}
+    errors = document.get("errors")
+    entries = [document, document.get("error"), *(errors[:16] if isinstance(errors, list) else [])]
+    indicators = []
+    for item in entries:
+        code = item.get("code") if isinstance(item, dict) else None
+        if isinstance(code, str) and re.fullmatch("[0-9]{1,6}", code):
+            code = int(code)
+        if type(code) is int and 0 <= code <= 999999 and code not in indicators:
+            indicators.append(code)
+    return {
+        "error_codes": indicators,
+        "correlation_ids": {
+            name: value for name in CORRELATION_HEADERS
+            if isinstance(value := response.getheader(name), str) and ID_PATTERN.fullmatch(value)
+        },
+    }
 
 
 def canonical_json(value) -> bytes:
@@ -155,12 +180,29 @@ def read_attempt_status(directory: Path, digest: str) -> dict | None:
         attempt = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()
         if attempt is None:
             return None
-        diagnostic = None
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_diagnostics'").fetchone():
-            diagnostic = db.execute(
-                "SELECT phase,http_status FROM dispatch_diagnostics WHERE manifest=?", (digest,),
-            ).fetchone()
-    return {**dict(attempt), "diagnostic": dict(diagnostic) if diagnostic else None}
+        return _attempt_evidence(db, attempt)
+
+
+def _attempt_evidence(db, attempt) -> dict:
+    row = dict(attempt)
+    digest = row["manifest"]
+    tables = {item[0] for item in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    diagnostic = None
+    if "dispatch_diagnostics" in tables:
+        diagnostic = db.execute("SELECT * FROM dispatch_diagnostics WHERE manifest=?", (digest,)).fetchone()
+    candidates = []
+    if "job_candidates" in tables:
+        candidates = [dict(item) for item in db.execute(
+            "SELECT job_id,source FROM job_candidates WHERE manifest=? ORDER BY job_id,source", (digest,),
+        )]
+    disposition = None
+    if "nonadmissions" in tables:
+        disposition = db.execute("SELECT evidence,closed_at FROM nonadmissions WHERE manifest=?", (digest,)).fetchone()
+    return {
+        **row, "job_verified": bool(row.get("job_verified") or row["result"]),
+        "diagnostic": {key: diagnostic[key] for key in diagnostic.keys() if key != "manifest"} if diagnostic else None,
+        "candidates": candidates, "disposition": "not_admitted" if disposition else None,
+    }
 
 
 def load_manifest(path: Path, digest: str) -> dict:
@@ -241,6 +283,24 @@ class CampaignLedger:
                     manifest TEXT PRIMARY KEY, phase TEXT NOT NULL, http_status INTEGER
                 )
             """)
+            for table, column, spec in (
+                ("attempts", "job_verified", "INTEGER NOT NULL DEFAULT 0"),
+                ("dispatch_diagnostics", "attempted_at", "TEXT"),
+                ("dispatch_diagnostics", "metadata", "TEXT"),
+            ):
+                if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS job_candidates (
+                    manifest TEXT NOT NULL, job_id TEXT NOT NULL, source TEXT NOT NULL,
+                    PRIMARY KEY (manifest,job_id,source)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS nonadmissions (
+                    manifest TEXT PRIMARY KEY, evidence TEXT NOT NULL, closed_at TEXT NOT NULL
+                )
+            """)
 
     @contextmanager
     def _transaction(self):
@@ -284,18 +344,20 @@ class CampaignLedger:
                 raise CampaignError("Use the private ledger for this exact instance.")
             if any(row["manifest"] == digest for row in attempts):
                 raise CampaignError("This manifest already has an attempt. Recover it instead.")
-            if any(row["usage"] is None for row in attempts):
+            closed = {row["manifest"] for row in db.execute("SELECT manifest FROM nonadmissions")}
+            active = [row for row in attempts if row["manifest"] not in closed]
+            if any(row["usage"] is None for row in active):
                 raise CampaignError("An outstanding reservation requires reconciliation.")
-            if any(row["usage"] > row["reserved"] or row["outcome"] != "control_passed" for row in attempts):
+            if any(row["usage"] > row["reserved"] or row["outcome"] != "control_passed" for row in active):
                 raise CampaignError("Resolve the previous usage overrun or failed control before progressing.")
             predecessors = tuple(STAGE_LIMITS)[:tuple(STAGE_LIMITS).index(stage)]
-            all_settled = {row["manifest"] for row in attempts}
-            stages_settled = {row["stage"] for row in attempts}
+            all_settled = {row["manifest"] for row in active}
+            stages_settled = {row["stage"] for row in active}
             if (any(predecessor not in stages_settled for predecessor in predecessors)
                     or any(s in predecessors and h not in all_settled for h, s in proposal["manifests"].items())):
                 raise CampaignError("An approved prerequisite stage remains incomplete.")
-            spent = sum(row["usage"] for row in attempts)
-            spent_stage = sum(row["usage"] for row in attempts if row["stage"] == stage)
+            spent = sum(row["usage"] for row in active)
+            spent_stage = sum(row["usage"] for row in active if row["stage"] == stage)
             if reserved > min(remaining - RESERVE, CAMPAIGN_LIMIT - RESERVE - spent, STAGE_LIMITS[stage] - spent_stage):
                 raise CampaignError("Regular quota or the approved stage limit cannot cover the reservation.")
             tag = "research-" + uuid4().hex
@@ -303,12 +365,16 @@ class CampaignLedger:
                 "INSERT INTO attempts (manifest,instance,stage,backend,tag,reserved) VALUES (?,?,?,?,?,?)",
                 (digest, instance, stage, binding["backend"], tag, reserved),
             )
+            db.execute(
+                "INSERT INTO dispatch_diagnostics (manifest,phase,attempted_at) VALUES (?,?,?)",
+                (digest, "reserved", now.astimezone(UTC).isoformat()),
+            )
         return self.attempt(digest)
 
     def find_attempt(self, digest: str) -> dict | None:
         with self._transaction() as db:
             row = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()
-        return None if row is None else dict(row)
+            return None if row is None else _attempt_evidence(db, row)
 
     def attempt(self, digest: str) -> dict:
         attempt = self.find_attempt(digest)
@@ -316,17 +382,51 @@ class CampaignLedger:
             raise CampaignError("No reserved attempt exists for this manifest.")
         return attempt
 
-    def record_acknowledgement(self, digest: str, job_id: str) -> None:
+    def observe_candidate(self, digest: str, job_id: str, source: str) -> None:
         if not isinstance(job_id, str) or not ID_PATTERN.fullmatch(job_id):
             raise AcknowledgementUnknown("No trustworthy job ID was returned. Recover by the persisted tag.")
         with self._transaction() as db:
-            row = db.execute("SELECT job_id FROM attempts WHERE manifest=?", (digest,)).fetchone()
-            if row is None or row["job_id"] not in (None, job_id):
-                raise CampaignError("The acknowledgement conflicts with the ledger.")
+            if db.execute("SELECT 1 FROM attempts WHERE manifest=?", (digest,)).fetchone() is None:
+                raise CampaignError("A reservation is required to record a candidate.")
+            db.execute("INSERT OR IGNORE INTO job_candidates VALUES (?,?,?)", (digest, job_id, source))
+
+    def bind_verified_job(self, digest: str, job_id: str) -> None:
+        if not isinstance(job_id, str) or not ID_PATTERN.fullmatch(job_id):
+            raise CampaignError("A verified workload requires a valid job ID.")
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()
+            if row is None or db.execute("SELECT 1 FROM nonadmissions WHERE manifest=?", (digest,)).fetchone():
+                raise CampaignError("An open admitted-workload record is required for binding.")
+            if row["job_id"] is not None and row["job_id"] != job_id:
+                if row["job_verified"] or row["result"] is not None or row["usage"] is not None:
+                    raise CampaignError("The verified workload conflicts with the ledger binding.")
+                db.execute("INSERT OR IGNORE INTO job_candidates VALUES (?,?,?)", (digest, row["job_id"], "legacy"))
             try:
-                db.execute("UPDATE attempts SET job_id=? WHERE manifest=?", (job_id, digest))
+                db.execute("UPDATE attempts SET job_id=?,job_verified=1 WHERE manifest=?", (job_id, digest))
             except sqlite3.IntegrityError:
                 raise CampaignError("This job is already bound to a different manifest.") from None
+
+    def close_not_admitted(self, digest: str, evidence: dict, approval: str, now: datetime) -> None:
+        # The operator verifies the private authoritative record before confirming its digest.
+        required = {"manifest_sha256", "instance_fingerprint", "tag", "source", "reference", "disposition"}
+        if (set(evidence) != required or evidence["manifest_sha256"] != digest
+                or evidence["source"] not in ("ibm_support", "ibm_activity_tracker")
+                or evidence["disposition"] != "no_workload_and_no_usage"
+                or not isinstance(evidence["reference"], str) or not evidence["reference"].strip()
+                or approval != manifest_digest(evidence)):
+            raise CampaignError("Closure requires separately approved IBM evidence of no workload and no usage.")
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()
+            if (row is None or evidence["tag"] != row["tag"] or evidence["instance_fingerprint"] != row["instance"]
+                    or row["job_verified"] or row["job_id"] is not None or row["result"] is not None
+                    or row["usage"] is not None
+                    or db.execute("SELECT 1 FROM job_candidates WHERE manifest=?", (digest,)).fetchone()):
+                raise CampaignError("IBM evidence conflicts with the reservation or existing workload observations.")
+            payload = canonical_json(evidence).decode()
+            existing = db.execute("SELECT evidence FROM nonadmissions WHERE manifest=?", (digest,)).fetchone()
+            if existing is not None and existing["evidence"] != payload:
+                raise CampaignError("The reservation already has a different closure record.")
+            db.execute("INSERT OR IGNORE INTO nonadmissions VALUES (?,?,?)", (digest, payload, now.isoformat()))
 
     def record_dispatch_issue(self, digest: str, error: AcknowledgementUnknown) -> None:
         if error.phase not in DISPATCH_PHASES:
@@ -337,7 +437,9 @@ class CampaignLedger:
         with self._transaction() as db:
             if db.execute("SELECT 1 FROM attempts WHERE manifest=?", (digest,)).fetchone() is None:
                 raise CampaignError("A reservation is required to record dispatch evidence.")
-            db.execute("INSERT OR IGNORE INTO dispatch_diagnostics VALUES (?,?,?)", (digest, error.phase, status))
+            db.execute("""
+                UPDATE dispatch_diagnostics SET phase=?,http_status=?,metadata=? WHERE manifest=? AND phase='reserved'
+            """, (error.phase, status, canonical_json(error.metadata).decode(), digest))
 
     def save_result(self, digest: str, job_id: str, result: dict) -> None:
         if result.get("source") != "physical_qpu" or result.get("manifest_sha256") != digest:
@@ -368,7 +470,7 @@ class CampaignLedger:
                 raise CampaignError("Complete the result and job binding before settling usage.")
             result = json.loads(row["result"])
             outcome = result.get("outcome")
-            if outcome not in ("control_passed", "control_failed", "malformed", "job_failed"):
+            if outcome not in ("control_passed", "control_failed", "malformed", "unavailable", "job_failed"):
                 raise CampaignError("A terminal result assessment is required before settling usage.")
             db.execute("UPDATE attempts SET usage=?,outcome=? WHERE manifest=?", (usage, outcome, digest))
 
@@ -386,23 +488,32 @@ def post_job_once(payload: dict, bearer: str, instance_crn: str) -> dict:
         "Accept": "application/json",
     }
     # Reserving before entering this boundary makes any exception conservative.
-    phase, status = "connection_or_send", None
+    phase, status, metadata = "connection_or_send", None, {}
     try:
         with closing(http.client.HTTPSConnection("quantum.cloud.ibm.com", timeout=30)) as connection:
             connection.request("POST", "/api/v1/jobs", body=canonical_json(payload), headers=headers)
             phase = "response_headers"
+            connection.sock.settimeout(SUBMISSION_RESPONSE_TIMEOUT)
             response = connection.getresponse()
             status = response.status
+            metadata = response_metadata(response)
             if not 200 <= status < 300:
+                try:
+                    raw = response.read(65_537)
+                    if len(raw) <= 65_536:
+                        metadata = response_metadata(response, json.loads(raw))
+                except (OSError, ValueError, http.client.HTTPException):
+                    pass
                 raise AcknowledgementUnknown(f"IBM returned HTTP {status}; acceptance remains unresolved.",
-                                             "http_status", status)
+                                             "http_status", status, metadata=metadata)
             phase = "response_body"
             raw = response.read(65_537)
             if len(raw) <= 65_536:
                 data = json.loads(raw)
                 if isinstance(data, dict) and isinstance(data.get("id"), str) and ID_PATTERN.fullmatch(data["id"]):
                     # Retain the ID even when acceptance or target need read-only verification.
-                    return {"id": data["id"], "backend": data.get("backend"), "http_status": status}
+                    return {"id": data["id"], "backend": data.get("backend"), "http_status": status,
+                            "metadata": metadata}
                 phase = "missing_job_id"
     except AcknowledgementUnknown:
         raise
@@ -410,7 +521,7 @@ def post_job_once(payload: dict, bearer: str, instance_crn: str) -> dict:
         pass
     raise AcknowledgementUnknown(
         f"Job acknowledgement is unresolved after {DISPATCH_PHASES[phase]}. Recover by the saved tag.",
-        phase, status,
+        phase, status, metadata=metadata,
     )
 
 
@@ -420,11 +531,18 @@ def dispatch_approved_bell(ledger, plan, proposal, owner_approval, binding, quot
         raise CampaignError("Only the approved Bell pilot on the bound Open instance is supported.")
     # The prepared payload is part of the approved digest. Job mode only.
     payload = plan.get("payload")
-    if not isinstance(payload, dict) or set(payload) != {"backend", "program_id", "params"}:
+    if (not isinstance(payload, dict) or set(payload) - {"backend", "program_id", "params", "calibration_id", "log_level"}
+            or not {"backend", "program_id", "params"} <= payload.keys()
+            or ("log_level" in payload and payload["log_level"] != "WARNING")
+            or ("calibration_id" in payload and (
+                not isinstance(payload["calibration_id"], str) or not ID_PATTERN.fullmatch(payload["calibration_id"])
+                or payload["calibration_id"] != plan["target"].get("calibration_id")
+            ))):
         raise CampaignError("Expected the frozen Bell Executor job-mode payload.")
     params = payload["params"]
     program = params.get("quantum_program") if isinstance(params, dict) else None
     if (payload["backend"] != binding.get("backend") or payload["program_id"] != "executor"
+            or payload.get("calibration_id") != plan["target"].get("calibration_id")
             or plan.get("expanded_executions") != 768 or not isinstance(program, dict)
             or params.get("schema_version") != "v2.0" or program.get("shots") != 256):
         raise CampaignError("The Bell payload does not match the approved workload.")
@@ -433,13 +551,16 @@ def dispatch_approved_bell(ledger, plan, proposal, owner_approval, binding, quot
     attempt = ledger.reserve(plan, proposal, owner_approval, binding, quota, now)
     try:
         ack = post_job_once({**payload, "tags": [attempt["tag"]]}, bearer, crn)
-        ledger.record_acknowledgement(attempt["manifest"], ack["id"])
+        ledger.observe_candidate(attempt["manifest"], ack["id"], "dispatch")
         if ack["http_status"] != 200 or ack["backend"] != payload["backend"]:
             raise AcknowledgementUnknown(
-                "A private job ID was saved. Recover to verify the acknowledgement status and target.",
-                "uncertain_acceptance", ack["http_status"],
+                "A candidate job ID was saved. Recover to verify the acknowledgement status and target.",
+                "uncertain_acceptance", ack["http_status"], metadata=ack.get("metadata"),
             )
+        ledger.record_dispatch_issue(attempt["manifest"], AcknowledgementUnknown(
+            "IBM returned a candidate job ID.", "acknowledged", ack["http_status"], metadata=ack.get("metadata"),
+        ))
     except AcknowledgementUnknown as error:
         ledger.record_dispatch_issue(attempt["manifest"], error)
         raise
-    return ledger.attempt(attempt["manifest"])
+    return ack

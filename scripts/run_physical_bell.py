@@ -26,7 +26,10 @@ from src.hardware_benchmarking.physical_campaign import (
     load_manifest,
     read_attempt_status,
     ru_units,
+    save_manifest,
+    timestamp,
 )
+from src.hardware_benchmarking.physical_incident import collect_incident
 from src.hardware_benchmarking.physical_keyring import enroll_credentials, saved_credentials, validate_credentials
 
 
@@ -98,14 +101,23 @@ def _status(args) -> None:
     if attempt is None:
         print("No dispatch attempt is recorded for this manifest.")
         return
-    if attempt["usage"] is None:
+    if attempt["disposition"] == "not_admitted":
+        print("Reservation closed with separately approved IBM evidence of nonadmission.")
+    elif attempt["usage"] is None:
         print(f"Open Bell reservation: {attempt['reserved'] / MICRO_RU:.2f} RU.")
     else:
         print(f"Final reconciled usage: {attempt['usage'] / MICRO_RU:.6f} RU.")
-    print("A private job ID is saved." if attempt["job_id"] else "No IBM job ID was saved.")
+    if attempt["job_verified"]:
+        print("A verified private job ID is saved.")
+    elif attempt["job_id"] or attempt["candidates"]:
+        print("Private candidate job IDs are saved. Recovery must verify the workload before binding.")
+    else:
+        print("No IBM job ID was saved.")
     if attempt["outcome"] is not None:
         print(f"Saved outcome: {attempt['outcome']}.")
     diagnostic = attempt["diagnostic"]
+    if diagnostic and diagnostic.get("attempted_at"):
+        print(f"Local reservation time: {diagnostic['attempted_at']}.")
     if diagnostic and diagnostic["phase"] in DISPATCH_PHASES:
         detail = DISPATCH_PHASES[diagnostic["phase"]]
         if diagnostic["http_status"] is not None:
@@ -115,8 +127,47 @@ def _status(args) -> None:
         print("The original HTTP outcome was not recorded.")
     if args.show_private_tag:
         print(f"Private recovery tag: {attempt['tag']}")
-    if attempt["usage"] is None:
+    if attempt["usage"] is None and attempt["disposition"] is None:
         print("Use recover with this manifest. Do not repeat submit.")
+
+
+def _diagnose(args, plan) -> None:
+    attempt = read_attempt_status(STATE_DIRECTORY, args.manifest)
+    if attempt is None or attempt["disposition"] is not None:
+        raise CampaignError("Use the original manifest for an existing open attempt.")
+    saved_time = (attempt["diagnostic"] or {}).get("attempted_at")
+    attempt_time = args.attempt_at or saved_time
+    if not attempt_time:
+        attempt_time = input("Approximate original attempt time (ISO 8601 with offset, e.g. 2026-01-15T19:30:00-05:00): ")
+    center = timestamp(attempt_time.strip())
+    key, crn = _credentials(plan, use_keyring=args.keyring)
+    bearer = _iam_token(key)
+    report = _read_open(
+        key, crn,
+        lambda _service, _backends: collect_incident(
+            plan, attempt, crn, bearer, center,
+            time_source="local_reservation" if attempt_time == saved_time else "operator_estimate",
+        ),
+        discover_backends=False,
+    )
+    report_path = save_manifest(STATE_DIRECTORY / "incidents", report)
+    print(f"Private incident report saved to {report_path}.")
+    print(f"Candidates: {report['candidate_count']}. Matching jobs: {len(report['matching_job_ids'])}.")
+    if not report["jobs_listing_complete"] or not report["workloads_listing_complete"] or any(
+        "failure" in receipt for receipt in report["responses"]
+    ) or report["detail_limit_reached"]:
+        print("Some evidence is incomplete. See the endpoint receipts in the private report.")
+    print("This diagnostic cannot establish rejection or close the reservation. Keep the report private.")
+
+
+def _close_not_admitted(args, ledger) -> None:
+    evidence = load_manifest(STATE_DIRECTORY / "incidents", args.evidence)
+    phrase = f"CLOSE NOT_ADMITTED {args.evidence}"
+    print("Proceed only with a reviewed IBM response or audit event confirming this attempt created no job and used no RUs.")
+    if input(f"Type {phrase} to authorize: ").strip() != phrase:
+        raise CampaignError("The exact nonadmission closure approval was not entered.")
+    ledger.close_not_admitted(args.manifest, evidence, args.evidence, datetime.now(UTC))
+    print("Recorded not_admitted. The original attempt and evidence were retained.")
 
 
 def _submit(args, plan, proposal, ledger) -> None:
@@ -154,7 +205,7 @@ def _submit(args, plan, proposal, ledger) -> None:
     attempt = dispatch_approved_bell(
         ledger, plan, proposal, args.proposal, binding, quota, crn, bearer, datetime.now(UTC),
     )
-    print(f"IBM acknowledged the Bell job. Private job ID {attempt['job_id']} was saved before polling.")
+    print(f"IBM acknowledged the Bell request. Private candidate job ID {attempt['id']} was saved before polling.")
     print("Use recover with the same manifest to check it. Keep the job ID private.")
 
 
@@ -164,7 +215,7 @@ def _recover(args, plan, ledger) -> None:
     charge = None
     if args.reconcile:
         job_id = attempt["job_id"]
-        if not job_id or attempt["result"] is None:
+        if not attempt["job_verified"] or not job_id or attempt["result"] is None:
             raise CampaignError("Recover the terminal result before reconciling the dashboard charge.")
         print(f"Match private job ID {job_id} in the Workloads dashboard before confirming usage.")
         if input("Full job ID from the matched dashboard row (private): ").strip() != job_id:
@@ -202,7 +253,7 @@ def _recover(args, plan, ledger) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("inspect", "status", "enroll-keyring", "submit", "recover"):
+    for command in ("inspect", "status", "enroll-keyring", "submit", "recover", "diagnose", "close-not-admitted"):
         sub = commands.add_parser(command)
         sub.add_argument("--manifest", required=True, help="full SHA-256 from the private manifest filename")
         if command in ("inspect", "submit"):
@@ -211,7 +262,11 @@ def main() -> int:
             sub.add_argument("--show-private-tag", action="store_true", help="show the private recovery tag locally")
         if command == "recover":
             sub.add_argument("--reconcile", action="store_true", help="confirm the dashboard charge for the recovered job")
-        if command in ("submit", "recover"):
+        if command == "diagnose":
+            sub.add_argument("--attempt-at", help="override the incident window center with an ISO 8601 time and offset")
+        if command == "close-not-admitted":
+            sub.add_argument("--evidence", required=True, help="digest of the privately reviewed IBM evidence record")
+        if command in ("submit", "recover", "diagnose"):
             sub.add_argument("--keyring", action="store_true", help="read the exact Open instance from GNOME Keyring")
     args = parser.parse_args()
     if args.command not in ("inspect", "status") and (not sys.stdin.isatty() or not sys.stdout.isatty()):
@@ -234,8 +289,14 @@ def main() -> int:
             enroll_credentials(plan, *_credentials(plan))
             print("Saved the credential pair for this Open instance in GNOME Keyring.")
             return 0
+        if args.command == "close-not-admitted":
+            _close_not_admitted(args, CampaignLedger(STATE_DIRECTORY))
+            return 0
         if version("qiskit-ibm-runtime") != RUNTIME_VERSION:
             raise CampaignError("Use the pinned research Runtime environment.")
+        if args.command == "diagnose":
+            _diagnose(args, plan)
+            return 0
         ledger = CampaignLedger(STATE_DIRECTORY)
         if args.command == "submit":
             _submit(args, plan, proposal, ledger)

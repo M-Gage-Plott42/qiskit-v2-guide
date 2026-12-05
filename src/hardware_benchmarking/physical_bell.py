@@ -1,8 +1,10 @@
 """Prepare the bounded Bell workload and recover an existing job by its private binding."""
 
+import base64
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from math import isfinite
+import zlib
 
 import numpy as np
 from qiskit import ClassicalRegister, QuantumCircuit
@@ -12,7 +14,9 @@ from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 
 from .bell import BIT_ORDER, EXPECTED, OPTIMIZATION_LEVEL, OUTCOMES, SHOTS, TRANSPILER_SEED, _circuits, _summarize_counts
 from .measurements import circuit_fingerprint
-from .physical_campaign import CampaignError, STAGE_LIMITS, canonical_json, instance_fingerprint, manifest_digest, ru_units
+from .physical_campaign import (
+    CampaignError, ID_PATTERN, STAGE_LIMITS, canonical_json, instance_fingerprint, manifest_digest, ru_units,
+)
 
 
 CALIBRATION_MAX_AGE = timedelta(hours=48)
@@ -158,6 +162,12 @@ def _prepare(backend, pair: tuple[int, int], target: dict) -> dict:
     sensitivity = 6 + SHOTS * sum(pub["duration_s"] + target["rep_delay_range_s"][1] for pub in pub_manifest.values())
     if ru_units(str(sensitivity / 60)) > STAGE_LIMITS["bell"]:
         raise CampaignError("The Bell pilot exceeds its modeled stage reservation.")
+    payload = {"program_id": "executor", "backend": backend.name, "params": params,
+               "log_level": options.environment.log_level}
+    if (calibration := target["calibration_id"]) is not None:
+        if not isinstance(calibration, str) or not ID_PATTERN.fullmatch(calibration):
+            raise CampaignError("The target returned an unsupported calibration ID.")
+        payload["calibration_id"] = calibration
     return {
         "compiler": {"level": OPTIMIZATION_LEVEL, "seed": TRANSPILER_SEED, "fingerprint_format": "OpenQASM 3"},
         "runtime_version": "0.51.0", "mode": "job", "observable_roles": {"bell_z": "ZZ", "bell_x": "XX", "x_q0_z": "control"},
@@ -166,7 +176,7 @@ def _prepare(backend, pair: tuple[int, int], target: dict) -> dict:
         "pricing": {"nominal_seconds": nominal, "sensitivity_seconds": sensitivity,
                     "nominal_subjobs": 1, "sensitivity_subjobs": 3, "overhead_per_subjob_s": 2,
                     "note": "Planning scenarios use target durations and repetition delays. Actual billed RUs may differ."},
-        "payload": {"program_id": "executor", "backend": backend.name, "params": params},
+        "payload": payload,
     }
 
 
@@ -246,6 +256,8 @@ def verified_binding(backend, crn: str, plan: dict, now: datetime) -> dict:
 
 
 def _bell_result(plan: dict, job) -> dict | None:
+    from qiskit_ibm_runtime.exceptions import IBMError, RuntimeJobFailureError
+
     state = job.status()
     if state not in ("DONE", "ERROR", "CANCELLED"):
         return None
@@ -254,17 +266,35 @@ def _bell_result(plan: dict, job) -> dict | None:
         "backend": plan["target"]["backend"], "calibration_utc": plan["target"]["calibration_utc"],
         "bit_order": BIT_ORDER, "measurements": {}, "terminal_state": state,
     }
+    try:
+        created = job.creation_date
+        if isinstance(created, datetime) and created.utcoffset() is not None:
+            result["job_created_utc"] = created.astimezone(UTC).isoformat()
+    except (IBMError, OSError, ValueError):
+        pass
     if state != "DONE":
         return {**result, "outcome": "job_failed"}
-    pubs = list(job.result())
+    try:
+        returned = job.result()
+    except (IBMError, RuntimeJobFailureError, OSError):
+        return {**result, "outcome": "unavailable"}
+    except (TypeError, ValueError, KeyError):
+        return {**result, "outcome": "malformed"}
+    try:
+        pubs = list(returned)
+    except TypeError:
+        return {**result, "outcome": "malformed"}
     if len(pubs) != len(plan["pub_order"]):
         return {**result, "outcome": "malformed"}
     measurements = result["measurements"]
     for name, pub in zip(plan["pub_order"], pubs, strict=True):
-        bits = getattr(pub.data, "c", None)
-        if bits is None or bits.num_bits != 2 or bits.num_shots != SHOTS:
+        bits = getattr(getattr(pub, "data", None), "c", None)
+        if getattr(bits, "num_bits", None) != 2 or getattr(bits, "num_shots", None) != SHOTS:
             continue
-        counts = bits.get_counts()
+        try:
+            counts = bits.get_counts()
+        except (AttributeError, TypeError, ValueError):
+            continue
         if (not isinstance(counts, dict) or set(counts) - set(OUTCOMES)
                 or any(type(count) is not int or count < 0 for count in counts.values())
                 or sum(counts.values()) != SHOTS):
@@ -278,29 +308,112 @@ def _bell_result(plan: dict, job) -> dict | None:
             "confidence_scope": "per_state_under_trusted_measurements_and_independent_shots"}
 
 
+def _read_scoped_job(service, crn: str, job_id: str):
+    from qiskit_ibm_runtime.api.exceptions import RequestsApiError
+
+    # Runtime 0.51 service.job() falls back to other instances after a 404.
+    client = service._active_api_client
+    if client._instance != crn or service.active_instance() != crn:
+        raise CampaignError("Direct job recovery requires the bound Open instance.")
+    try:
+        raw = client.job_get(job_id, exclude_params=True)
+    except RequestsApiError as error:
+        if error.status_code == 404:
+            return None
+        raise CampaignError("The bound instance did not return the saved job by ID.") from None
+    if not isinstance(raw, dict) or raw.get("id") != job_id:
+        raise CampaignError("The direct job response conflicts with the requested ID.")
+    return service._decode_job(raw)
+
+
+def compare_executor_params(expected, returned) -> str:
+    """Allow equivalent QPY serialization while checking the complete wire settings."""
+    try:
+        if isinstance(returned, dict) and canonical_json(expected) == canonical_json(returned):
+            return "exact"
+        records = []
+        for params in (expected, returned):
+            if not isinstance(params, dict) or params.get("schema_version") != "v2.0":
+                return "different"
+            settings = dict(params)
+            program = settings["quantum_program"] = dict(params["quantum_program"])
+            circuits = program["circuits"] = dict(program["circuits"])
+            encoded = circuits.pop("b64_data")
+            if circuits.get("num_programs") != 3 or not isinstance(encoded, str) or len(encoded) > 524_288:
+                return "different"
+            inflater = zlib.decompressobj()
+            raw = inflater.decompress(base64.b64decode(encoded, validate=True), 2_097_153)
+            if not inflater.eof or inflater.unused_data or len(raw) > 2_097_152:
+                return "different"
+            records.append(canonical_json(settings))
+        if records[0] != records[1]:
+            return "different"
+
+        from qiskit_ibm_runtime.quantum_program.params_converters import QUANTUM_PROGRAM_PARAMS_CONVERTERS
+
+        codec = QUANTUM_PROGRAM_PARAMS_CONVERTERS["v2.0"]
+        decoded = []
+        for params in (expected, returned):
+            program, _ = codec.decoder(codec.model.model_validate(params))
+            circuits = []
+            for item in program.items:
+                circuit = item.circuit
+                layout = circuit.layout
+                permutation = None if layout is None else (
+                    layout.initial_index_layout(), layout.final_index_layout(),
+                )
+                circuits.append((circuit_fingerprint(circuit), permutation))
+            decoded.append(circuits)
+        if decoded[0] == decoded[1] and len(decoded[0]) == 3:
+            return "circuit_equivalent"
+    except (ImportError, KeyError, TypeError, ValueError, RecursionError, QiskitError, OSError, zlib.error):
+        pass
+    return "different"
+
+
 def recover_bell(ledger, plan: dict, service, crn: str, dashboard_confirmed_ru=None, *, as_displayed=False) -> str:
     """Lookup an existing workload after a new verified-instance check. No submission path."""
     digest = manifest_digest(plan)
     attempt = ledger.attempt(digest)
     if instance_fingerprint(crn) != attempt["instance"] or service.active_instance() != crn:
         raise CampaignError("Recovery requires the exact Open instance from the private ledger.")
+    if attempt["disposition"] == "not_admitted":
+        raise CampaignError("This attempt was closed with independently confirmed nonadmission evidence.")
     matches = service.jobs(limit=2, instance=crn, job_tags=[attempt["tag"]], include_mocks=False)
     if not isinstance(matches, list):
         raise CampaignError("IBM did not return a usable recovery listing. Keep the reservation open.")
-    if not matches:
-        raise CampaignError("No job with the recovery tag is visible yet. Keep the reservation open and do not resubmit.")
+    jobs = {}
+    for job in matches:
+        job_id = job.job_id()
+        ledger.observe_candidate(digest, job_id, "tag_listing")
+        jobs[job_id] = job
     if len(matches) > 1:
         raise CampaignError("Multiple jobs match the recovery tag. Keep the reservation open and do not resubmit.")
-    job = matches[0]
-    if (getattr(job, "instance", None) != crn or attempt["tag"] not in (job.tags or [])
-            or service.active_instance() != crn):
-        raise CampaignError("The existing job conflicts with the approved instance or tag.")
-    job_id = job.job_id()
-    ledger.record_acknowledgement(digest, job_id)
-    if job.primitive_id != "executor" or getattr(job.backend(), "name", None) != attempt["backend"]:
-        raise CampaignError("The private job ID was saved, but its target or primitive differs from the approval.")
-    if canonical_json(job.inputs) != canonical_json(plan["payload"]["params"]):
-        raise CampaignError("The recovered job parameters disagree with the approved payload.")
+    direct_ids = {item["job_id"] for item in attempt["candidates"] if item["source"] in ("dispatch", "legacy")}
+    if attempt["job_id"]:
+        direct_ids.add(attempt["job_id"])
+    for job_id in sorted(direct_ids - jobs.keys()):
+        if (job := _read_scoped_job(service, crn, job_id)) is not None:
+            jobs[job_id] = job
+    if not jobs:
+        raise CampaignError("No matching job is visible on the bound instance. Keep the reservation open.")
+    verified = {}
+    for job_id, job in jobs.items():
+        if (getattr(job, "instance", None) != crn or attempt["tag"] not in (job.tags or [])
+                or service.active_instance() != crn):
+            conflict = "instance_or_tag"
+        elif job.primitive_id != "executor" or getattr(job.backend(), "name", None) != attempt["backend"]:
+            conflict = "target_or_primitive"
+        elif compare_executor_params(plan["payload"]["params"], job.inputs) == "different":
+            conflict = "payload_mismatch"
+        else:
+            verified[job_id] = job
+            continue
+        ledger.observe_candidate(digest, job_id, conflict)
+    if len(verified) != 1:
+        raise CampaignError("No unique workload passed the instance, tag, target, primitive and payload checks.")
+    job_id, job = next(iter(verified.items()))
+    ledger.bind_verified_job(digest, job_id)
     if attempt["result"] is None:
         result = _bell_result(plan, job)
         if result is None:

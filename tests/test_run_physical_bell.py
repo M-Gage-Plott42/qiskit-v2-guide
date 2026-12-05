@@ -2,16 +2,18 @@
 
 from copy import deepcopy
 from io import StringIO
+import json
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from scripts import run_physical_bell as cli
 from src.hardware_benchmarking import physical_campaign as campaign
-from tests.test_physical_campaign import CRN, fixture
+from src.hardware_benchmarking import physical_incident as incident
+from tests.test_physical_campaign import CRN, NOW, fixture
 
 
 class OperatorTests(unittest.TestCase):
@@ -49,7 +51,7 @@ class OperatorTests(unittest.TestCase):
             patch.object(cli, "_iam_token", return_value="synthetic-bearer") as iam,
             patch.object(cli, "_read_open", side_effect=lambda _key, _crn, read, **_kwargs: read(service, [backend])) as reader,
             patch.object(cli, "verified_binding", return_value=self.binding) as verify,
-            patch.object(cli, "dispatch_approved_bell", return_value={"job_id": "private-id"}) as dispatch,
+            patch.object(cli, "dispatch_approved_bell", return_value={"id": "private-id"}) as dispatch,
             patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")),
         ):
             try:
@@ -82,7 +84,7 @@ class OperatorTests(unittest.TestCase):
         code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("status", tty=False)
         self.assertEqual(code, 0)
         self.assertIn("Open Bell reservation: 0.25 RU", output)
-        self.assertIn("original HTTP outcome was not recorded", output)
+        self.assertIn("Local reservation time", output)
         self.assertNotIn(row["tag"], output)
         for action in (credentials, iam, reader, dispatch):
             action.assert_not_called()
@@ -101,6 +103,42 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("No dispatch attempt", output)
         self.assertFalse((self.directory / "campaign.sqlite3").exists())
+
+    def test_diagnose_uses_keyring_and_saves_evidence_without_writing_the_ledger(self):
+        ledger = campaign.CampaignLedger(self.directory)
+        row = ledger.reserve(self.plan, campaign.approval_proposal([self.plan]), self.proposal,
+                             self.binding, self.quota, NOW)
+        before = ledger.path.read_bytes()
+        report = {"candidate_count": 0, "matching_job_ids": [], "jobs_listing_complete": True,
+                  "workloads_listing_complete": False, "responses": [], "detail_limit_reached": False}
+        with patch.object(cli, "collect_incident", return_value=report) as collect:
+            code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("diagnose", "--keyring")
+        self.assertEqual(code, 0)
+        self.assertIn("Some evidence is incomplete", output)
+        self.assertIn("cannot establish rejection", output)
+        credentials.assert_called_once_with(self.plan, use_keyring=True)
+        iam.assert_called_once_with("synthetic-key")
+        reader.assert_called_once()
+        self.assertEqual(reader.call_args.kwargs, {"discover_backends": False})
+        collect.assert_called_once_with(self.plan, row, CRN, "synthetic-bearer", NOW, time_source="local_reservation")
+        dispatch.assert_not_called()
+        saved, = (self.directory / "incidents").glob("*.json")
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(saved.read_bytes()), report)
+        self.assertEqual(ledger.path.read_bytes(), before)
+
+    def test_nonadmission_cli_refuses_diagnostic_observations_even_with_confirmation(self):
+        ledger = campaign.CampaignLedger(self.directory)
+        ledger.reserve(self.plan, campaign.approval_proposal([self.plan]), self.proposal, self.binding, self.quota, NOW)
+        evidence = campaign.save_manifest(self.directory / "incidents", {"disposition": "evidence_only"}).stem
+        code, output, credentials, iam, reader, _verify, dispatch = self.run_cli(
+            "close-not-admitted", "--evidence", evidence, inputs=(f"CLOSE NOT_ADMITTED {evidence}",),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("separately approved IBM evidence", output)
+        self.assertIsNone(ledger.attempt(self.manifest)["disposition"])
+        for action in (credentials, iam, reader, dispatch):
+            action.assert_not_called()
 
     def test_enrollment_requests_hidden_credentials_without_cloud_or_ledger(self):
         with patch.object(cli, "enroll_credentials") as enroll:
@@ -196,7 +234,7 @@ class OperatorTests(unittest.TestCase):
         ledger = campaign.CampaignLedger(self.directory)
         ledger.reserve(plan, campaign.approval_proposal([plan]), self.proposal,
                        self.binding, self.quota, campaign.timestamp(self.binding["checked_at"]))
-        ledger.record_acknowledgement(self.manifest, "private-id")
+        ledger.bind_verified_job(self.manifest, "private-id")
         ledger.save_result(self.manifest, "private-id", {
             "source": "physical_qpu", "manifest_sha256": self.manifest, "outcome": "control_failed", "measurements": {},
         })
@@ -224,6 +262,93 @@ class OperatorTests(unittest.TestCase):
             iam.assert_not_called()
 
 
+class IncidentReadTests(unittest.TestCase):
+    def test_time_window_pagination_and_exact_match_use_only_fixed_scope_gets(self):
+        plan, _, _ = fixture()
+        tag = "fixture-private-tag"
+        attempt = {"instance": plan["instance_fingerprint"], "manifest": campaign.manifest_digest(plan),
+                   "backend": plan["target"]["backend"], "tag": tag, "job_id": None, "candidates": []}
+        job = {"id": "job-a", "backend": attempt["backend"], "program": {"id": "executor"},
+               "created": NOW.isoformat(), "tags": [tag], "params": plan["payload"]["params"],
+               "user_id": "secret-person", "status_reason": "secret-message"}
+        unrelated = {"id": "job-b", "backend": "other", "created": NOW.isoformat()}
+        requests = []
+
+        def reply(method, target, *, headers):
+            url = urlsplit(target)
+            params = parse_qs(url.query)
+            requests.append((url.path, params))
+            self.assertEqual(method, "GET")
+            self.assertEqual(headers["Service-CRN"], CRN)
+            self.assertEqual(headers["Authorization"], "Bearer fixture-token")
+            self.assertEqual(headers["IBM-API-Version"], "2026-04-15")
+            response = Mock(status=200)
+            response.getheader.return_value = None
+            if url.path == "/api/v1/jobs":
+                offset = int(params["offset"][0])
+                data = {"jobs": [[unrelated], [job]][offset], "offset": offset, "count": 2}
+            elif url.path == "/api/v1/workloads":
+                if "next" in params:
+                    self.assertEqual(params["next"], ["fixture-cursor"])
+                    data = {"workloads": [job], "total_count": 2}
+                else:
+                    data = {"workloads": [unrelated], "total_count": 2,
+                            "next": {"href": "https://untrusted.test/v1/delete?next=fixture-cursor&backend=wrong"}}
+            else:
+                data = {
+                    "/api/v1/instance": {"plan_id": "open-fixture", "crn": CRN},
+                    "/api/v1/tags": {"tags": [tag]},
+                    "/api/v1/instances/usage": {"usage_consumed_ru": 0},
+                    "/api/v1/jobs/job-a": job,
+                    "/api/v1/jobs/job-a/metrics": {"usage": {"status": "complete", "unit": "resource_units", "value": 0}},
+                }[url.path]
+            response.read.return_value = json.dumps(data).encode()
+            return response
+
+        def connect(host, timeout):
+            self.assertEqual((host, timeout), ("quantum.cloud.ibm.com", 30))
+            connection = Mock()
+            connection.request.side_effect = lambda *args, **kwargs: setattr(
+                connection.getresponse, "return_value", reply(*args, **kwargs),
+            )
+            return connection
+
+        with patch.object(incident.http.client, "HTTPSConnection", side_effect=connect):
+            report = incident.collect_incident(plan, attempt, CRN, "fixture-token", NOW, time_source="operator_estimate")
+        self.assertEqual(len(requests), 9)
+        self.assertTrue(report["jobs_listing_complete"])
+        self.assertTrue(report["workloads_listing_complete"])
+        self.assertEqual(report["matching_job_ids"], ["job-a"])
+        self.assertEqual(report["disposition"], "evidence_only")
+        for path, params in requests:
+            if path in ("/api/v1/jobs", "/api/v1/workloads"):
+                self.assertIn("created_after", params)
+                self.assertIn("created_before", params)
+                self.assertFalse({"backend", "tags", "status", "program"} & params.keys())
+        stored = json.dumps(report)
+        for private in (CRN, "fixture-token", "secret-person", "secret-message", "untrusted.test"):
+            self.assertNotIn(private, stored)
+        self.assertTrue(all("body_sha256" in receipt for receipt in report["responses"]))
+
+    def test_empty_or_unavailable_listings_produce_observations_only(self):
+        plan, _, _ = fixture()
+        attempt = {"instance": plan["instance_fingerprint"], "manifest": campaign.manifest_digest(plan),
+                   "backend": plan["target"]["backend"], "tag": "fixture-tag", "job_id": None, "candidates": []}
+
+        def read(path, _params, _crn, _bearer):
+            if path == "/jobs":
+                return {"jobs": [], "count": 0, "offset": 0}, {}
+            return None, {"failure": "http_or_schema", "http_status": 403}
+
+        with patch.object(incident, "_get", side_effect=read) as get:
+            report = incident.collect_incident(plan, attempt, CRN, "fixture-token", NOW, time_source="operator_estimate")
+        self.assertEqual(get.call_count, 5)
+        self.assertEqual(report["candidate_count"], 0)
+        self.assertEqual(report["disposition"], "evidence_only")
+        self.assertTrue(report["jobs_listing_complete"])
+        self.assertFalse(report["workloads_listing_complete"])
+
+
 class DashboardChargeTests(unittest.TestCase):
     def test_rounded_dashboard_display_keeps_precise_final_ru_and_rejects_pending(self):
         with TemporaryDirectory() as tmp:
@@ -233,7 +358,7 @@ class DashboardChargeTests(unittest.TestCase):
             proposal = campaign.approval_proposal([plan])
             attempt = ledger.reserve(plan, proposal, campaign.manifest_digest(proposal), binding, quota, when)
             digest = attempt["manifest"]
-            ledger.record_acknowledgement(digest, "private-id")
+            ledger.bind_verified_job(digest, "private-id")
             ledger.save_result(digest, "private-id", {
                 "source": "physical_qpu", "manifest_sha256": digest, "outcome": "control_passed",
             })
