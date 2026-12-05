@@ -47,7 +47,7 @@ class OperatorTests(unittest.TestCase):
             patch("builtins.input", side_effect=inputs),
             patch.object(cli, "_credentials", return_value=("synthetic-key", CRN)) as credentials,
             patch.object(cli, "_iam_token", return_value="synthetic-bearer") as iam,
-            patch.object(cli, "_read_open", side_effect=lambda _key, _crn, reader: reader(service, [backend])) as reader,
+            patch.object(cli, "_read_open", side_effect=lambda _key, _crn, read, **_kwargs: read(service, [backend])) as reader,
             patch.object(cli, "verified_binding", return_value=self.binding) as verify,
             patch.object(cli, "dispatch_approved_bell", return_value={"job_id": "private-id"}) as dispatch,
             patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")),
@@ -74,6 +74,33 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("expected digest", output)
         for action in (credentials, reader, dispatch):
             action.assert_not_called()
+
+    def test_status_reports_open_reservation_without_credentials_or_private_identifiers(self):
+        ledger = campaign.CampaignLedger(self.directory)
+        row = ledger.reserve(self.plan, campaign.approval_proposal([self.plan]), self.proposal,
+                             self.binding, self.quota, campaign.timestamp(self.binding["checked_at"]))
+        code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("status", tty=False)
+        self.assertEqual(code, 0)
+        self.assertIn("Open Bell reservation: 0.25 RU", output)
+        self.assertIn("original HTTP outcome was not recorded", output)
+        self.assertNotIn(row["tag"], output)
+        for action in (credentials, iam, reader, dispatch):
+            action.assert_not_called()
+        ledger.record_dispatch_issue(self.manifest, campaign.AcknowledgementUnknown("raw failure", "http_status", 503))
+        code, output, *_ = self.run_cli("status", "--show-private-tag", tty=False)
+        self.assertEqual(code, 1)
+        self.assertNotIn(row["tag"], output)
+        code, output, *_ = self.run_cli("status", "--show-private-tag")
+        self.assertEqual(code, 0)
+        self.assertIn(row["tag"], output)
+        self.assertIn("HTTP 503", output)
+        self.assertNotIn("raw failure", output)
+
+    def test_status_for_unused_manifest_does_not_create_a_ledger(self):
+        code, output, *_ = self.run_cli("status", tty=False)
+        self.assertEqual(code, 0)
+        self.assertIn("No dispatch attempt", output)
+        self.assertFalse((self.directory / "campaign.sqlite3").exists())
 
     def test_enrollment_requests_hidden_credentials_without_cloud_or_ledger(self):
         with patch.object(cli, "enroll_credentials") as enroll:
@@ -192,6 +219,7 @@ class OperatorTests(unittest.TestCase):
             self.assertEqual(recover.call_args.kwargs, {"as_displayed": True})
             self.assertIn("control_failed", output)
             reader.assert_called_once()
+            self.assertEqual(reader.call_args.kwargs, {"discover_backends": False})
             dispatch.assert_not_called()
             iam.assert_not_called()
 

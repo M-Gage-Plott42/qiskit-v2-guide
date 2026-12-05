@@ -7,6 +7,7 @@ import http.client
 import json
 from pathlib import Path
 import socket
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -103,7 +104,7 @@ class CampaignTests(unittest.TestCase):
             self.assertEqual(attempt["reserved"], 250_000)
             self.assertEqual(payload["tags"], [attempt["tag"]])
             self.assertNotIn("session_id", payload)
-            return {"id": "synthetic-job", "backend": payload["backend"]}
+            return {"id": "synthetic-job", "backend": payload["backend"], "http_status": 200}
 
         with patch.object(campaign, "post_job_once", side_effect=post) as transport:
             row = campaign.dispatch_approved_bell(self.ledger, self.plan, self.proposal, self.approval,
@@ -112,7 +113,8 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(transport.call_count, 1)
 
     def test_lost_acknowledgement_keeps_budget_reserved_and_never_resends(self):
-        with patch.object(campaign, "post_job_once", side_effect=campaign.AcknowledgementUnknown("lost")) as post:
+        error = campaign.AcknowledgementUnknown("sensitive upstream text", "http_status", 503)
+        with patch.object(campaign, "post_job_once", side_effect=error) as post:
             with self.assertRaises(campaign.AcknowledgementUnknown):
                 campaign.dispatch_approved_bell(self.ledger, self.plan, self.proposal, self.approval,
                                                 self.binding, self.quota, CRN, "synthetic-token", NOW)
@@ -120,7 +122,34 @@ class CampaignTests(unittest.TestCase):
                 campaign.dispatch_approved_bell(self.ledger, self.plan, self.proposal, self.approval,
                                                 self.binding, self.quota, CRN, "synthetic-token", NOW)
         post.assert_called_once()
-        self.assertIsNone(self.ledger.attempt(campaign.manifest_digest(self.plan))["usage"])
+        row = campaign.read_attempt_status(self.directory, campaign.manifest_digest(self.plan))
+        self.assertIsNone(row["usage"])
+        self.assertEqual(row["diagnostic"], {"phase": "http_status", "http_status": 503})
+        self.assertNotIn(b"sensitive upstream text", self.ledger.path.read_bytes())
+
+    def test_unexpected_success_status_preserves_job_id_for_recovery(self):
+        result = {"id": "synthetic-job", "backend": "test-device", "http_status": 202}
+        with patch.object(campaign, "post_job_once", return_value=result) as post:
+            with self.assertRaisesRegex(campaign.AcknowledgementUnknown, "ID was saved"):
+                campaign.dispatch_approved_bell(self.ledger, self.plan, self.proposal, self.approval,
+                                                self.binding, self.quota, CRN, "synthetic-token", NOW)
+        post.assert_called_once()
+        row = campaign.read_attempt_status(self.directory, campaign.manifest_digest(self.plan))
+        self.assertEqual(row["job_id"], "synthetic-job")
+        self.assertEqual(row["diagnostic"], {"phase": "uncertain_acceptance", "http_status": 202})
+        self.assertIsNone(row["usage"])
+
+    def test_status_reads_legacy_ledger_without_migrating_it(self):
+        attempt = self.reserve()
+        db = sqlite3.connect(self.ledger.path)
+        try:
+            db.execute("DROP TABLE dispatch_diagnostics")
+        finally:
+            db.close()
+        before = self.ledger.path.read_bytes()
+        row = campaign.read_attempt_status(self.directory, attempt["manifest"])
+        self.assertEqual(row, {**attempt, "diagnostic": None})
+        self.assertEqual(self.ledger.path.read_bytes(), before)
 
     def test_changed_encoded_shots_rejected_even_with_new_digest(self):
         changed = deepcopy(self.plan)
@@ -173,10 +202,13 @@ class CampaignTests(unittest.TestCase):
 
 class TransportTests(unittest.TestCase):
     def test_single_http_request_for_redirect_server_error_and_lost_acknowledgement(self):
-        for response in (
-            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://not-used\r\nContent-Length: 0\r\n\r\n",
-            b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
-            b"",
+        for response, phase, status in (
+            (b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://not-used\r\nContent-Length: 0\r\n\r\n",
+             "http_status", 307),
+            (b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n", "http_status", 503),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad", "response_body", 200),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", "missing_job_id", 200),
+            (b"", "response_headers", None),
         ):
             with self.subTest(response=response):
                 client, server = socket.socketpair()
@@ -196,8 +228,9 @@ class TransportTests(unittest.TestCase):
                 thread = Thread(target=read_request, daemon=True)
                 thread.start()
                 with patch.object(campaign.http.client, "HTTPSConnection", return_value=connection) as factory:
-                    with self.assertRaises(campaign.AcknowledgementUnknown):
+                    with self.assertRaises(campaign.AcknowledgementUnknown) as error:
                         campaign.post_job_once({"backend": "test-device"}, "synthetic-token", CRN)
+                self.assertEqual((error.exception.phase, error.exception.http_status), (phase, status))
                 thread.join(2)
                 self.assertFalse(thread.is_alive())
                 factory.assert_called_once_with("quantum.cloud.ibm.com", timeout=30)

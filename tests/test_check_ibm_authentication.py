@@ -105,6 +105,19 @@ class CheckIbmAuthenticationTests(unittest.TestCase):
         self.assertNotIn(INSTANCE_CRN, output.getvalue())
         self.assertNotIn("synthetic-private", output.getvalue())
 
+    def test_explicit_scope_can_be_verified_without_discovering_operational_backends(self):
+        service = Mock()
+        service.instances.return_value = [{"crn": INSTANCE_CRN, "plan": "open"}]
+        service.active_instance.return_value = INSTANCE_CRN
+        reader = Mock(return_value="recovery status")
+        result = authentication.read_open_instance(
+            TOKEN, INSTANCE_CRN, Mock(return_value=service), reader, discover_backends=False,
+        )
+        self.assertEqual(result, "recovery status")
+        reader.assert_called_once_with(service, [])
+        service.backends.assert_not_called()
+        self.assertEqual(service.active_instance.call_count, 2)
+
     def test_missing_paid_and_ambiguous_instances_fail_before_backend_discovery(self):
         valid_entry = {"crn": INSTANCE_CRN, "plan": "open"}
         for entries in (

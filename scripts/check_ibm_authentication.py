@@ -21,7 +21,7 @@ class ReadinessError(ValueError):
     """A diagnostic that is safe to show without a traceback."""
 
 
-def read_open_instance(token: str, instance_crn: str, service_factory, read_data):
+def read_open_instance(token: str, instance_crn: str, service_factory, read_data, *, discover_backends=True):
     """Run a read-only callback against an explicitly verified Open instance."""
     if not token or any(character.isspace() for character in token):
         raise ReadinessError("Supply a nonempty API key without whitespace.")
@@ -45,9 +45,13 @@ def read_open_instance(token: str, instance_crn: str, service_factory, read_data
                 ]
                 if len(entries) != 1 or entries[0].get("plan") != "open" or service.active_instance() != instance_crn:
                     raise ReadinessError(unmatched)
-                backends = service.backends(instance=instance_crn, operational=True, simulator=False, include_mocks=False)
-                if not backends:
-                    raise ReadinessError("No operational physical backend was returned for this instance.")
+                backends = []
+                if discover_backends:
+                    backends = service.backends(
+                        instance=instance_crn, operational=True, simulator=False, include_mocks=False,
+                    )
+                    if not backends:
+                        raise ReadinessError("No operational physical backend was returned for this instance.")
                 result = read_data(service, backends)
                 if service.active_instance() != instance_crn:
                     raise ReadinessError(unmatched)

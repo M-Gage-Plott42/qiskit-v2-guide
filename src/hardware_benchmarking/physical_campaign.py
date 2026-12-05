@@ -26,6 +26,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DIGEST_PATTERN = re.compile("[0-9a-f]{64}")
 ID_PATTERN = re.compile("[A-Za-z0-9_-]{1,128}")
 OPEN_CRN = re.compile(r"crn:v1:bluemix:public:quantum-computing:us-east:a/[0-9a-f]{32}:[A-Za-z0-9-]+::")
+DISPATCH_PHASES = {
+    "connection_or_send": "connection or request send",
+    "response_headers": "response headers",
+    "response_body": "response body",
+    "http_status": "unexpected HTTP status",
+    "missing_job_id": "missing or invalid job ID",
+    "uncertain_acceptance": "job ID returned with an unexpected status or backend",
+}
 
 
 class CampaignError(ValueError):
@@ -34,6 +42,11 @@ class CampaignError(ValueError):
 
 class AcknowledgementUnknown(CampaignError):
     """An attempt might have been accepted. Lookup only by the persisted tag."""
+
+    def __init__(self, message, phase=None, http_status=None):
+        super().__init__(message)
+        self.phase = phase
+        self.http_status = http_status
 
 
 def canonical_json(value) -> bytes:
@@ -126,6 +139,30 @@ def save_manifest(path: Path, document: dict) -> Path:
     return target
 
 
+def read_attempt_status(directory: Path, digest: str) -> dict | None:
+    """Read a private reservation and any transport evidence without changing the ledger."""
+    if not DIGEST_PATTERN.fullmatch(digest):
+        raise CampaignError("The manifest digest is invalid.")
+    path = private_directory(directory, create=False) / "campaign.sqlite3"
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
+        raise CampaignError("The ledger must be an owner-owned regular file with mode 0600.")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        db.row_factory = sqlite3.Row
+        attempt = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()
+        if attempt is None:
+            return None
+        diagnostic = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_diagnostics'").fetchone():
+            diagnostic = db.execute(
+                "SELECT phase,http_status FROM dispatch_diagnostics WHERE manifest=?", (digest,),
+            ).fetchone()
+    return {**dict(attempt), "diagnostic": dict(diagnostic) if diagnostic else None}
+
+
 def load_manifest(path: Path, digest: str) -> dict:
     """Read an immutable owner-only manifest by its full content digest."""
     if not DIGEST_PATTERN.fullmatch(digest):
@@ -197,6 +234,11 @@ class CampaignLedger:
                     backend TEXT NOT NULL, tag TEXT UNIQUE NOT NULL,
                     reserved INTEGER NOT NULL, job_id TEXT UNIQUE,
                     usage INTEGER, outcome TEXT, result TEXT
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS dispatch_diagnostics (
+                    manifest TEXT PRIMARY KEY, phase TEXT NOT NULL, http_status INTEGER
                 )
             """)
 
@@ -286,6 +328,17 @@ class CampaignLedger:
             except sqlite3.IntegrityError:
                 raise CampaignError("This job is already bound to a different manifest.") from None
 
+    def record_dispatch_issue(self, digest: str, error: AcknowledgementUnknown) -> None:
+        if error.phase not in DISPATCH_PHASES:
+            return
+        status = error.http_status
+        if type(status) is not int or not 100 <= status <= 599:
+            status = None
+        with self._transaction() as db:
+            if db.execute("SELECT 1 FROM attempts WHERE manifest=?", (digest,)).fetchone() is None:
+                raise CampaignError("A reservation is required to record dispatch evidence.")
+            db.execute("INSERT OR IGNORE INTO dispatch_diagnostics VALUES (?,?,?)", (digest, error.phase, status))
+
     def save_result(self, digest: str, job_id: str, result: dict) -> None:
         if result.get("source") != "physical_qpu" or result.get("manifest_sha256") != digest:
             raise CampaignError("The result does not correspond to the approved physical workload.")
@@ -333,20 +386,32 @@ def post_job_once(payload: dict, bearer: str, instance_crn: str) -> dict:
         "Accept": "application/json",
     }
     # Reserving before entering this boundary makes any exception conservative.
+    phase, status = "connection_or_send", None
     try:
         with closing(http.client.HTTPSConnection("quantum.cloud.ibm.com", timeout=30)) as connection:
             connection.request("POST", "/api/v1/jobs", body=canonical_json(payload), headers=headers)
+            phase = "response_headers"
             response = connection.getresponse()
-            if response.status == 200:
-                raw = response.read(65_537)
-                if len(raw) <= 65_536:
-                    data = json.loads(raw)
-                    if (isinstance(data, dict) and data.get("backend") == payload["backend"]
-                            and isinstance(data.get("id"), str) and ID_PATTERN.fullmatch(data["id"])):
-                        return {"id": data["id"], "backend": data["backend"]}
+            status = response.status
+            if not 200 <= status < 300:
+                raise AcknowledgementUnknown(f"IBM returned HTTP {status}; acceptance remains unresolved.",
+                                             "http_status", status)
+            phase = "response_body"
+            raw = response.read(65_537)
+            if len(raw) <= 65_536:
+                data = json.loads(raw)
+                if isinstance(data, dict) and isinstance(data.get("id"), str) and ID_PATTERN.fullmatch(data["id"]):
+                    # Retain the ID even when acceptance or target need read-only verification.
+                    return {"id": data["id"], "backend": data.get("backend"), "http_status": status}
+                phase = "missing_job_id"
+    except AcknowledgementUnknown:
+        raise
     except (OSError, ValueError, http.client.HTTPException):
         pass
-    raise AcknowledgementUnknown("Job acknowledgement is unresolved. Recover by the saved tag.")
+    raise AcknowledgementUnknown(
+        f"Job acknowledgement is unresolved after {DISPATCH_PHASES[phase]}. Recover by the saved tag.",
+        phase, status,
+    )
 
 
 def dispatch_approved_bell(ledger, plan, proposal, owner_approval, binding, quota, crn, bearer, now) -> dict:
@@ -366,6 +431,15 @@ def dispatch_approved_bell(ledger, plan, proposal, owner_approval, binding, quot
     if not isinstance(bearer, str) or not bearer or any(character.isspace() for character in bearer):
         raise CampaignError("An explicit temporary IAM bearer token is required.")
     attempt = ledger.reserve(plan, proposal, owner_approval, binding, quota, now)
-    ack = post_job_once({**payload, "tags": [attempt["tag"]]}, bearer, crn)
-    ledger.record_acknowledgement(attempt["manifest"], ack["id"])
+    try:
+        ack = post_job_once({**payload, "tags": [attempt["tag"]]}, bearer, crn)
+        ledger.record_acknowledgement(attempt["manifest"], ack["id"])
+        if ack["http_status"] != 200 or ack["backend"] != payload["backend"]:
+            raise AcknowledgementUnknown(
+                "A private job ID was saved. Recover to verify the acknowledgement status and target.",
+                "uncertain_acceptance", ack["http_status"],
+            )
+    except AcknowledgementUnknown as error:
+        ledger.record_dispatch_issue(attempt["manifest"], error)
+        raise
     return ledger.attempt(attempt["manifest"])

@@ -19,10 +19,12 @@ from src.hardware_benchmarking.physical_campaign import (
     AcknowledgementUnknown,
     CampaignError,
     CampaignLedger,
+    DISPATCH_PHASES,
     MICRO_RU,
     approval_proposal,
     dispatch_approved_bell,
     load_manifest,
+    read_attempt_status,
     ru_units,
 )
 from src.hardware_benchmarking.physical_keyring import enroll_credentials, saved_credentials, validate_credentials
@@ -61,7 +63,7 @@ def _iam_token(key: str) -> str:
     raise CampaignError("IBM IAM token exchange failed before workload dispatch.")
 
 
-def _read_open(key, crn, reader):
+def _read_open(key, crn, reader, *, discover_backends=True):
     from qiskit_ibm_runtime import QiskitRuntimeService
 
     def with_safe_errors(service, backends):
@@ -70,7 +72,7 @@ def _read_open(key, crn, reader):
         except CampaignError as error:
             raise ReadinessError(str(error)) from None
 
-    return read_open_instance(key, crn, QiskitRuntimeService, with_safe_errors)
+    return read_open_instance(key, crn, QiskitRuntimeService, with_safe_errors, discover_backends=discover_backends)
 
 
 def _load_plan(digest: str) -> dict:
@@ -89,6 +91,32 @@ def _describe(plan, digest, proposal_hash=None) -> None:
         print(f"Bell-only proposal {proposal_hash}")
     print(f"Model {price['nominal_seconds']:.4f} s nominal / {price['sensitivity_seconds']:.4f} s sensitivity")
     print("The Bell reservation is 0.25 RU and the temporary reserve is 0.50 RU.")
+
+
+def _status(args) -> None:
+    attempt = read_attempt_status(STATE_DIRECTORY, args.manifest)
+    if attempt is None:
+        print("No dispatch attempt is recorded for this manifest.")
+        return
+    if attempt["usage"] is None:
+        print(f"Open Bell reservation: {attempt['reserved'] / MICRO_RU:.2f} RU.")
+    else:
+        print(f"Final reconciled usage: {attempt['usage'] / MICRO_RU:.6f} RU.")
+    print("A private job ID is saved." if attempt["job_id"] else "No IBM job ID was saved.")
+    if attempt["outcome"] is not None:
+        print(f"Saved outcome: {attempt['outcome']}.")
+    diagnostic = attempt["diagnostic"]
+    if diagnostic and diagnostic["phase"] in DISPATCH_PHASES:
+        detail = DISPATCH_PHASES[diagnostic["phase"]]
+        if diagnostic["http_status"] is not None:
+            detail += f" (HTTP {diagnostic['http_status']})"
+        print(f"Dispatch diagnostic: {detail}.")
+    elif not attempt["job_id"]:
+        print("The original HTTP outcome was not recorded.")
+    if args.show_private_tag:
+        print(f"Private recovery tag: {attempt['tag']}")
+    if attempt["usage"] is None:
+        print("Use recover with this manifest. Do not repeat submit.")
 
 
 def _submit(args, plan, proposal, ledger) -> None:
@@ -146,6 +174,7 @@ def _recover(args, plan, ledger) -> None:
     status = _read_open(
         key, crn,
         lambda service, _backends: recover_bell(ledger, plan, service, crn, charge, as_displayed=args.reconcile),
+        discover_backends=False,
     )
     attempt = ledger.attempt(args.manifest)
     print(f"Private job ID {attempt['job_id']}")
@@ -173,18 +202,22 @@ def _recover(args, plan, ledger) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("inspect", "enroll-keyring", "submit", "recover"):
+    for command in ("inspect", "status", "enroll-keyring", "submit", "recover"):
         sub = commands.add_parser(command)
         sub.add_argument("--manifest", required=True, help="full SHA-256 from the private manifest filename")
         if command in ("inspect", "submit"):
             sub.add_argument("--proposal", required=True, help="full SHA-256 from the private Bell-only proposal")
+        if command == "status":
+            sub.add_argument("--show-private-tag", action="store_true", help="show the private recovery tag locally")
         if command == "recover":
             sub.add_argument("--reconcile", action="store_true", help="confirm the dashboard charge for the recovered job")
         if command in ("submit", "recover"):
             sub.add_argument("--keyring", action="store_true", help="read the exact Open instance from GNOME Keyring")
     args = parser.parse_args()
-    if args.command != "inspect" and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+    if args.command not in ("inspect", "status") and (not sys.stdin.isatty() or not sys.stdout.isatty()):
         parser.exit(1, "Use a private interactive terminal for authenticated commands.\n")
+    if args.command == "status" and args.show_private_tag and not sys.stdout.isatty():
+        parser.exit(1, "Use a private interactive terminal to display the recovery tag.\n")
     try:
         plan = _load_plan(args.manifest)
         if args.command in ("inspect", "submit"):
@@ -193,6 +226,9 @@ def main() -> int:
                 raise CampaignError("The proposal does not bind exactly this Bell manifest and reservation.")
         if args.command == "inspect":
             _describe(plan, args.manifest, args.proposal)
+            return 0
+        if args.command == "status":
+            _status(args)
             return 0
         if args.command == "enroll-keyring":
             enroll_credentials(plan, *_credentials(plan))

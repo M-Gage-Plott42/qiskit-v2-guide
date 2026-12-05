@@ -284,16 +284,21 @@ def recover_bell(ledger, plan: dict, service, crn: str, dashboard_confirmed_ru=N
     attempt = ledger.attempt(digest)
     if instance_fingerprint(crn) != attempt["instance"] or service.active_instance() != crn:
         raise CampaignError("Recovery requires the exact Open instance from the private ledger.")
-    matches = service.jobs(limit=2, backend_name=attempt["backend"], instance=crn,
-                           job_tags=[attempt["tag"]], program_id="executor", include_mocks=False)
-    if len(matches) != 1:
-        raise CampaignError("The recovery tag has no unique job. Keep the reservation open.")
+    matches = service.jobs(limit=2, instance=crn, job_tags=[attempt["tag"]], include_mocks=False)
+    if not isinstance(matches, list):
+        raise CampaignError("IBM did not return a usable recovery listing. Keep the reservation open.")
+    if not matches:
+        raise CampaignError("No job with the recovery tag is visible yet. Keep the reservation open and do not resubmit.")
+    if len(matches) > 1:
+        raise CampaignError("Multiple jobs match the recovery tag. Keep the reservation open and do not resubmit.")
     job = matches[0]
-    if (job.instance != crn or job.backend().name != attempt["backend"] or job.primitive_id != "executor"
-            or attempt["tag"] not in job.tags or service.active_instance() != crn):
-        raise CampaignError("The existing job conflicts with the approved instance, target or tag.")
+    if (getattr(job, "instance", None) != crn or attempt["tag"] not in (job.tags or [])
+            or service.active_instance() != crn):
+        raise CampaignError("The existing job conflicts with the approved instance or tag.")
     job_id = job.job_id()
     ledger.record_acknowledgement(digest, job_id)
+    if job.primitive_id != "executor" or getattr(job.backend(), "name", None) != attempt["backend"]:
+        raise CampaignError("The private job ID was saved, but its target or primitive differs from the approval.")
     if canonical_json(job.inputs) != canonical_json(plan["payload"]["params"]):
         raise CampaignError("The recovered job parameters disagree with the approved payload.")
     if attempt["result"] is None:

@@ -75,11 +75,16 @@ The SQLite ledger uses an exclusive transaction and a unique manifest key to wri
 
 ### 3. Recover, then reconcile the billed charge
 
+After an unresolved acknowledgement or interruption, keep the same manifest. Check the local reservation, then look up the attempt through the authorized Open instance. With GNOME Keyring enrolled, use the following commands.
+
 ```bash
-python -m scripts.run_physical_bell recover --manifest "$manifest"
+python -m scripts.run_physical_bell status --manifest "$manifest"
+python -m scripts.run_physical_bell recover --keyring --manifest "$manifest"
 ```
 
-Use this same command after a dropped acknowledgement or process interruption. The ledger continues to hold its reservation. Recovery looks for exactly one existing job by tag, explicit instance and target, and matches the approved parameters before decoding. An absent or ambiguous match keeps the reservation open. If the job is running, check the dashboard and run `recover` after it reaches a terminal state. Use **Workloads** to open the matching job. Bell postprocessing preserves valid counts even when the asymmetry control fails and records malformed output separately. Keep the job ID private.
+Omit `--keyring` to enter the credential pair at hidden prompts. `status` uses only the local ledger. It can report a saved HTTP status and the phase that failed. Records from earlier versions may lack that evidence. Add `--show-private-tag` to `status` in a private terminal if you need the correlation tag for a workload lookup.
+
+`recover` searches the exact Open instance for the saved tag, including workloads on unavailable targets. It requires one match and verifies the target, Executor program and approved parameters before decoding. A missing or ambiguous match keeps the reservation open. The workload could have been accepted even if it is absent from the first listing. Do not repeat `submit` or replace the reserved manifest. Use the full **Workloads** page for the same instance to check for the tagged attempt. If it is running, run `recover` after it reaches a terminal state. Keep the tag and job ID private. Bell postprocessing preserves valid counts when the asymmetry control fails and records malformed output separately.
 
 After recovering the terminal result and locating its final dashboard charge, run:
 

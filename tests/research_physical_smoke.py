@@ -123,12 +123,23 @@ class PhysicalBellTests(unittest.TestCase):
         job.metrics.return_value = {"usage": {"status": "pending", "value": 0, "unit": "resource_units"}}
         service = Mock()
         service.active_instance.return_value = CRN
-        for ambiguous in ([], [job, job]):
+        for ambiguous, message in (([], "No job"), ([job, job], "Multiple jobs"), (None, "usable recovery listing")):
             service.jobs.return_value = ambiguous
-            with self.assertRaisesRegex(CampaignError, "no unique job"):
+            with self.assertRaisesRegex(CampaignError, message):
                 recover_bell(self.ledger, plan, service, CRN)
             self.assertIsNone(self.ledger.attempt(digest)["job_id"])
         service.jobs.return_value = [job]
+        job.tags = ["wrong-tag"]
+        with self.assertRaisesRegex(CampaignError, "instance or tag"):
+            recover_bell(self.ledger, plan, service, CRN)
+        self.assertIsNone(self.ledger.attempt(digest)["job_id"])
+        job.tags = [attempt["tag"]]
+        job.backend.return_value = SimpleNamespace(name="wrong-target")
+        with self.assertRaisesRegex(CampaignError, "target or primitive differs"):
+            recover_bell(self.ledger, plan, service, CRN)
+        self.assertEqual(self.ledger.attempt(digest)["job_id"], "mock-id")
+        job.result.assert_not_called()
+        job.backend.return_value = backend
         job.inputs = {}
         with self.assertRaisesRegex(CampaignError, "parameters disagree"):
             recover_bell(self.ledger, plan, service, CRN)
@@ -144,4 +155,6 @@ class PhysicalBellTests(unittest.TestCase):
         self.assertEqual(recover_bell(self.ledger, plan, service, CRN, 0.04), "reconciled")
         self.assertEqual(self.ledger.attempt(digest)["usage"], 40_000)
         job.result.assert_called_once()
+        service.jobs.assert_called_with(limit=2, instance=CRN, job_tags=[attempt["tag"]], include_mocks=False)
+        service.job.assert_not_called()
         service._run.assert_not_called()
