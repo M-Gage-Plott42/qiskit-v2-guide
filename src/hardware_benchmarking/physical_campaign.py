@@ -86,12 +86,13 @@ def _fresh(value, now: datetime) -> None:
         raise CampaignError("Refresh the instance or quota observation before execution.")
 
 
-def private_directory(path: Path) -> Path:
+def private_directory(path: Path, *, create: bool = True) -> Path:
     path = Path(path).expanduser()
     resolved = path.resolve()
     if resolved.is_relative_to(PROJECT_ROOT) or path.is_symlink():
         raise CampaignError("Use a private state directory outside the checkout.")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
     st = path.stat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
         raise CampaignError("The state directory must be owned by the operator and have mode 0700.")
@@ -123,6 +124,29 @@ def save_manifest(path: Path, document: dict) -> Path:
     finally:
         temporary.unlink()
     return target
+
+
+def load_manifest(path: Path, digest: str) -> dict:
+    """Read an immutable owner-only manifest by its full content digest."""
+    if not DIGEST_PATTERN.fullmatch(digest):
+        raise CampaignError("Use the full SHA-256 digest from the private JSON filename.")
+    directory = private_directory(path, create=False)
+    try:
+        fd = os.open(directory / (digest + ".json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise CampaignError("Each private manifest must be an owner-owned regular file with mode 0600.")
+            raw = stream.read()
+    except OSError:
+        raise CampaignError("The requested private manifest is unavailable.") from None
+    try:
+        value = json.loads(raw)
+        if isinstance(value, dict) and hashlib.sha256(raw).hexdigest() == digest and canonical_json(value) == raw:
+            return value
+    except (ValueError, RecursionError):
+        pass
+    raise CampaignError("The private manifest bytes do not match the expected digest and format.")
 
 
 def approval_proposal(plans: list[dict]) -> dict:
@@ -239,12 +263,16 @@ class CampaignLedger:
             )
         return self.attempt(digest)
 
-    def attempt(self, digest: str) -> dict:
+    def find_attempt(self, digest: str) -> dict | None:
         with self._transaction() as db:
             row = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()
-        if row is None:
+        return None if row is None else dict(row)
+
+    def attempt(self, digest: str) -> dict:
+        attempt = self.find_attempt(digest)
+        if attempt is None:
             raise CampaignError("No reserved attempt exists for this manifest.")
-        return dict(row)
+        return attempt
 
     def record_acknowledgement(self, digest: str, job_id: str) -> None:
         if not isinstance(job_id, str) or not ID_PATTERN.fullmatch(job_id):
@@ -268,9 +296,18 @@ class CampaignLedger:
                 raise CampaignError("This result conflicts with the ledger.")
             db.execute("UPDATE attempts SET result=? WHERE manifest=?", (data, digest))
 
-    def settle(self, digest: str, job_id: str, metrics: dict, dashboard_confirmed_ru) -> None:
+    def settle(self, digest: str, job_id: str, metrics: dict, dashboard_confirmed_ru, *, as_displayed=False) -> None:
         usage = final_usage(metrics)
-        if ru_units(dashboard_confirmed_ru) != usage:
+        if as_displayed:
+            if not isinstance(dashboard_confirmed_ru, str) or not re.fullmatch(r"\d{1,6}\.\d{2,9}", dashboard_confirmed_ru):
+                raise CampaignError("Enter the dashboard RU value with its displayed decimal places.")
+            display = Decimal(dashboard_confirmed_ru)
+            billed = Decimal(str(metrics["usage"]["value"]))
+            # The dashboard may abbreviate the charge. The ledger always uses billed RUs.
+            matches = abs(display - billed) <= Decimal(5).scaleb(display.as_tuple().exponent - 1)
+        else:
+            matches = ru_units(dashboard_confirmed_ru) == usage
+        if not matches:
             raise CampaignError("Dashboard confirmation and final billed RUs disagree.")
         with self._transaction() as db:
             row = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()

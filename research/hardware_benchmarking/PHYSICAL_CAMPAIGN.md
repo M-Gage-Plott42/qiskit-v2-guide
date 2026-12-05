@@ -31,18 +31,56 @@ The base designs total 158,464 executions. The earlier 38-job illustrations give
 
 ## Execution boundary and recovery
 
-The CLI supports planning only. The dispatch and recovery functions have local wire and mock validation. The live IBM POST, returned payload format, and billed-usage reconciliation remain untested. Wire those functions into an operator execution command only after focused review of the priced pilot and explicit approval of its manifest and proposal digests.
+The IBM dashboard shows available quota and workload status. The repository's owner-operated terminal command submits the Bell job. Its dispatch and recovery paths have local wire and mock validation. The first operator-run pilot supplies live IBM POST, result, and billed-usage evidence.
 
-Before dispatch, repeat the explicit Open binding check and require a fresh target and quota observation for that instance within five minutes. Recompile on the refreshed calibration, compare prepared circuit identities, settings and timing to the priced manifest, and require sufficient confirmed regular quota with zero outstanding external workloads. If the device or compiled workload differs, price a replacement and obtain fresh approval.
+### 1. Inspect the priced Bell workload
+
+From the repository root, use the same private directory created by the planner. Set the two variables to the **full** SHA-256 values from the manifest and proposal filenames, omitting `.json`.
+
+```bash
+source artifacts/venv-research-runtime/bin/activate
+unset QISKIT_ENABLE_LEGACY_HARDWARE_SMOKE
+manifest='PASTE_THE_FULL_BELL_MANIFEST_DIGEST'
+proposal='PASTE_THE_FULL_BELL_PROPOSAL_DIGEST'
+python -m scripts.run_physical_bell inspect --manifest "$manifest" --proposal "$proposal"
+```
+
+Inspection checks the private files and prints the bound target, allocation and timing estimates without authenticating. Confirm the displayed quote covers Bell Z, Bell X and X-on-q0, with 256 shots each.
+
+### 2. Approve and submit one pilot
+
+Refresh **Instances** and read the remaining regular RUs for the same Open instance. In **Workloads** (the **View all** link beside recent workloads), check for queued or running work on that instance. The code also checks pending workloads through the bound instance. At least 0.75 regular RU must remain.
+
+```bash
+python -m scripts.run_physical_bell submit --manifest "$manifest" --proposal "$proposal"
+```
+
+Enter the fresh RU reading, then type the exact `SUBMIT <full proposal digest>` shown by the command to approve one job. Enter the API key and CRN only when the terminal hides input. The command revalidates the Open instance, target, circuit payload and pending status before attempting one POST. If fresh validation detects a changed target, return to read-only discovery for a new quote. Record the returned job ID privately.
+
+The quota observation and binding must be within five minutes of dispatch. Recompilation compares the prepared circuit identities, settings and timing to the priced manifest. The SDK check covers pending workloads on the Open instance.
 
 The SQLite ledger uses an exclusive transaction and a unique manifest key to write a reservation and correlation tag before the single job POST. The transport uses a direct TLS connection to the versioned IBM endpoint with an explicit temporary bearer token and instance CRN. It follows neither retries nor redirects. The returned ID is persisted before any status or result reads. A tag supports lookup and is not a server-side idempotency key. [Job REST contract](https://quantum.cloud.ibm.com/docs/en/api/qiskit-runtime-rest/tags/jobs)
 
-After a dropped acknowledgement or process interruption, use exactly one matching existing job by tag, explicit instance and target. Match the approved parameters before decoding. If there is zero or more than one match, keep the reservation and stop until the workload is unambiguously reconciled. Polling is read-only. Bell postprocessing records malformed output and failed controls separately and preserves valid counts even when the asymmetry test fails. Public scientific summaries omit the private job ID.
+### 3. Recover, then reconcile the billed charge
 
-Release the reservation only after the job is terminal, its outcome is persisted, billing status is complete in RUs, and the matched dashboard charge confirms it. A pending zero retains the reservation. An overrun or failed critical control stops further execution. Record the actual billed amount even if it exceeds the planning ceiling. Keep the ledger outside the checkout. [IBM usage migration](https://quantum.cloud.ibm.com/docs/en/guides/migrate-to-resource-units)
+```bash
+python -m scripts.run_physical_bell recover --manifest "$manifest"
+```
+
+Use this same command after a dropped acknowledgement or process interruption. The ledger continues to hold its reservation. Recovery looks for exactly one existing job by tag, explicit instance and target, and matches the approved parameters before decoding. An absent or ambiguous match keeps the reservation open. If the job is running, check the dashboard and run `recover` after it reaches a terminal state. Use **Workloads** to open the matching job. Bell postprocessing preserves valid counts even when the asymmetry control fails and records malformed output separately. Keep the job ID private.
+
+After recovering the terminal result and locating its final dashboard charge, run:
+
+```bash
+python -m scripts.run_physical_bell recover --manifest "$manifest" --reconcile
+```
+
+Enter the full private job ID and the billed RU value exactly as shown. The ledger records the final API charge, checking agreement at the dashboard's displayed precision. A pending zero retains the reservation. An overrun, malformed result or failed critical control stops further execution. Keep the ledger outside the checkout. [IBM Workloads and monitoring](https://quantum.cloud.ibm.com/docs/en/ibm-quantum-compute/monitor-job) · [IBM usage migration](https://quantum.cloud.ibm.com/docs/en/guides/migrate-to-resource-units)
 
 ## Local checkpoint evidence
 
 The existing pinned Runtime environment passed dependency verification. The focused authentication, planner, transport and ledger suite passed 23 tests. A socket-pair test observed one client POST for each of a redirect, server error and lost acknowledgement. Recovery, unique durable reservations, stale bindings, payload mutation and pending usage were exercised with mocks. These checks establish client behavior. IBM job admission and recovery from an actual acknowledged request still need evidence.
 
 The bundled FakeManilaV2 preview contained 768 executions and priced at 2.1963 seconds nominal and 6.3883 seconds in the sensitivity scenario. Those are fake-target estimates, with no current physical target or quota claim. The Research Runtime workflow commands passed 70 tests locally, including all 324 GHZ compiler replays. The classroom validator passed 278 tests and 13 fresh-kernel notebooks. Bash smoke, Ruff and the configured hooks passed. The owner-operated read-only authentication described in the acceptance record is a separate observation.
+
+The operator CLI follow-up passed 23 focused tests, including exact confirmation, a noninteractive refusal, pending-workload refusal, duplicate prevention, and read-only recovery. The local Research Runtime workflow commands passed 80 tests and all 324 GHZ compiler replays. The classroom validator passed 288 tests and 13 fresh-kernel notebooks. The owner’s saved manifest and proposal passed offline inspection. Live submission and billed usage remain untested by these checks.

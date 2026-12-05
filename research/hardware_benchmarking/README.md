@@ -73,4 +73,4 @@ Use the optional Runtime environment for the fake-backend run and compilation re
 
 Use the `research/hardware-benchmarking` branch. The [offline GHZ3 mitigation comparison](MITIGATION_RESULTS.md) implements the noise-management design in the [protocol](EXPERIMENT_PROTOCOL.md#noise-management). The [four-site Ising benchmark](ISING_RESULTS.md) compares the exact ground energy, a locally optimized ansatz, and snapshot evaluations at fixed parameters. The [review checkpoint](REVIEW_CHECKPOINT.md) captures the Bell/GHZ audit disposition and the separate research CI gate.
 
-The [physical campaign plan](PHYSICAL_CAMPAIGN.md) describes the separate read-only planner and the mocked Bell dispatch and recovery boundary. The accepted standalone offline package remains tied to `94d7fb7`.
+The [physical campaign plan](PHYSICAL_CAMPAIGN.md) describes the separate read-only planner and the guarded owner-operated Bell launch and recovery commands. The accepted standalone offline package remains tied to `94d7fb7`.

@@ -1,0 +1,218 @@
+"""Owner-operated launch and recovery for the priced Open Plan Bell pilot."""
+
+import argparse
+from contextlib import closing
+from datetime import UTC, datetime
+from getpass import GetPassWarning, getpass
+import http.client
+from importlib.metadata import PackageNotFoundError, version
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from urllib.parse import urlencode
+import warnings
+
+from scripts.check_ibm_authentication import RUNTIME_VERSION, ReadinessError, read_open_instance
+from src.hardware_benchmarking.physical_bell import recover_bell, verified_binding
+from src.hardware_benchmarking.physical_campaign import (
+    AcknowledgementUnknown,
+    CampaignError,
+    CampaignLedger,
+    MICRO_RU,
+    approval_proposal,
+    dispatch_approved_bell,
+    instance_fingerprint,
+    load_manifest,
+    ru_units,
+)
+
+
+STATE_DIRECTORY = Path.home() / ".local/state/qiskit-hardware-research"
+
+
+def _credentials(plan: dict) -> tuple[str, str]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", GetPassWarning)
+        key = getpass("IBM Quantum API key (hidden): ")
+        crn = getpass("Exact Open instance CRN (hidden): ")
+    if not key or any(character.isspace() for character in key):
+        raise CampaignError("Supply a nonempty API key without whitespace.")
+    if instance_fingerprint(crn) != plan["instance_fingerprint"]:
+        raise CampaignError("The supplied CRN differs from the priced Open instance.")
+    return key, crn
+
+
+def _iam_token(key: str) -> str:
+    """Get an ephemeral IAM credential without logging the request or response."""
+    body = urlencode({"grant_type": "urn:ibm:params:oauth:grant-type:apikey", "apikey": key})
+    headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+    try:
+        with closing(http.client.HTTPSConnection("iam.cloud.ibm.com", timeout=30)) as client:
+            client.request("POST", "/identity/token", body=body, headers=headers)
+            response = client.getresponse()
+            if response.status == 200:
+                raw = response.read(65_537)
+                if len(raw) <= 65_536:
+                    data = json.loads(raw)
+                    token = data.get("access_token") if isinstance(data, dict) else None
+                    if isinstance(token, str) and token and not any(char.isspace() for char in token):
+                        return token
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    raise CampaignError("IBM IAM token exchange failed before workload dispatch.")
+
+
+def _read_open(key, crn, reader):
+    from qiskit_ibm_runtime import QiskitRuntimeService
+
+    def with_safe_errors(service, backends):
+        try:
+            return reader(service, backends)
+        except CampaignError as error:
+            raise ReadinessError(str(error)) from None
+
+    return read_open_instance(key, crn, QiskitRuntimeService, with_safe_errors)
+
+
+def _load_plan(digest: str) -> dict:
+    plan = load_manifest(STATE_DIRECTORY, digest)
+    if (plan.get("scope") != "open_plan_candidate" or plan.get("stage") != "bell"
+            or plan.get("expanded_executions") != 768 or plan.get("runtime_version") != RUNTIME_VERSION):
+        raise CampaignError("Use a priced 768-execution Bell proposal for an explicit Open instance.")
+    return plan
+
+
+def _describe(plan, digest, proposal_hash=None) -> None:
+    price = plan["pricing"]
+    print(f"Bell Z, Bell X and X-on-q0 control on {plan['target']['backend']} · 256 shots each")
+    print(f"Manifest {digest}")
+    if proposal_hash is not None:
+        print(f"Bell-only proposal {proposal_hash}")
+    print(f"Model {price['nominal_seconds']:.4f} s nominal / {price['sensitivity_seconds']:.4f} s sensitivity")
+    print("The Bell reservation is 0.25 RU and the temporary reserve is 0.50 RU.")
+
+
+def _submit(args, plan, proposal, ledger) -> None:
+    if ledger.find_attempt(args.manifest) is not None:
+        raise CampaignError("This Bell manifest already has a ledger attempt. Run recover.")
+    _describe(plan, args.manifest, args.proposal)
+    remaining = ru_units(input("Fresh remaining regular Open RUs from the Instances dashboard: ").strip(), reserve=False)
+    if remaining < plan["reserve_micro_ru"] + proposal["temporary_reserve_micro_ru"]:
+        raise CampaignError("The Bell allocation plus the reserve requires at least 0.75 regular RU.")
+    observed_at = datetime.now(UTC).isoformat()
+    phrase = f"SUBMIT {args.proposal}"
+    print("This approves one physical Bell job after the fresh Open, target and pending-workload checks.")
+    if input(f"Type {phrase} to authorize: ").strip() != phrase:
+        raise CampaignError("The exact Bell authorization was not entered.")
+    key, crn = _credentials(plan)
+
+    def recheck(service, backends):
+        matches = [backend for backend in backends if backend.name == plan["target"]["backend"]]
+        if len(matches) != 1:
+            raise CampaignError("The priced backend is not uniquely available. Prepare a new proposal.")
+        binding = verified_binding(matches[0], crn, plan, datetime.now(UTC))
+        pending = service.jobs(limit=1, instance=crn, pending=True, include_mocks=False)
+        if not isinstance(pending, list) or pending:
+            raise CampaignError("Zero pending workloads could not be verified on the Open instance.")
+        return binding
+
+    bearer = _iam_token(key)
+    binding = _read_open(key, crn, recheck)
+    quota = {
+        "instance_fingerprint": plan["instance_fingerprint"],
+        "remaining_regular_micro_ru": remaining,
+        "pending_workloads": 0,
+        "checked_at": observed_at,
+    }
+    attempt = dispatch_approved_bell(
+        ledger, plan, proposal, args.proposal, binding, quota, crn, bearer, datetime.now(UTC),
+    )
+    print(f"IBM acknowledged the Bell job. Private job ID {attempt['job_id']} was saved before polling.")
+    print("Use recover with the same manifest to check it. Keep the job ID private.")
+
+
+def _recover(args, plan, ledger) -> None:
+    attempt = ledger.attempt(args.manifest)
+    key, crn = _credentials(plan)
+    charge = None
+    if args.reconcile:
+        job_id = attempt["job_id"]
+        if not job_id or attempt["result"] is None:
+            raise CampaignError("Recover the terminal result before reconciling the dashboard charge.")
+        print(f"Match private job ID {job_id} in the Workloads dashboard before confirming usage.")
+        if input("Full job ID from the matched dashboard row (private): ").strip() != job_id:
+            raise CampaignError("The dashboard job ID differs from the ledger.")
+        charge = input("Final billed RU shown for that job, with its displayed decimals: ").strip()
+
+    status = _read_open(
+        key, crn,
+        lambda service, _backends: recover_bell(ledger, plan, service, crn, charge, as_displayed=args.reconcile),
+    )
+    attempt = ledger.attempt(args.manifest)
+    print(f"Private job ID {attempt['job_id']}")
+    if status == "waiting_for_terminal_result":
+        print("Workload has not reached a terminal state. Return to recover after the dashboard shows completion.")
+        return
+
+    result = json.loads(attempt["result"])
+    print(f"Saved outcome {result['outcome']}")
+    for name, details in result["measurements"].items():
+        print(f"{name} ({details['shots']} shots) {details['counts']}")
+    if "summary" in result:
+        summary = result["summary"]
+        print(f"ZZ {summary['zz']:.6f} · XX {summary['xx']:.6f} · control 01 {summary['control_01_fraction']:.6f}")
+        print(f"Fidelity lower-bound estimate {summary['fidelity_lower_bound_estimate']:.6f} · "
+              f"per-state 95% lower limit {summary['fidelity_lower_confidence_bound_95']:.6f}")
+    if attempt["usage"] is None:
+        print("Reservation remains open. Run recover --reconcile once the matched dashboard charge is final.")
+    else:
+        print(f"Final reconciled usage {attempt['usage'] / MICRO_RU:.6f} RU.")
+        if attempt["usage"] > attempt["reserved"] or result["outcome"] != "control_passed":
+            print("Further execution is blocked pending review of the preserved outcome or overrun.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("inspect", "submit", "recover"):
+        sub = commands.add_parser(command)
+        sub.add_argument("--manifest", required=True, help="full SHA-256 from the private manifest filename")
+        if command in ("inspect", "submit"):
+            sub.add_argument("--proposal", required=True, help="full SHA-256 from the private Bell-only proposal")
+        else:
+            sub.add_argument("--reconcile", action="store_true", help="confirm the dashboard charge for the recovered job")
+    args = parser.parse_args()
+    if args.command != "inspect" and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+        parser.exit(1, "Use a private interactive terminal for authenticated commands.\n")
+    try:
+        plan = _load_plan(args.manifest)
+        if args.command in ("inspect", "submit"):
+            proposal = load_manifest(STATE_DIRECTORY, args.proposal)
+            if proposal != approval_proposal([plan]):
+                raise CampaignError("The proposal does not bind exactly this Bell manifest and reservation.")
+        if args.command == "inspect":
+            _describe(plan, args.manifest, args.proposal)
+            return 0
+        if version("qiskit-ibm-runtime") != RUNTIME_VERSION:
+            raise CampaignError("Use the pinned research Runtime environment.")
+        ledger = CampaignLedger(STATE_DIRECTORY)
+        if args.command == "submit":
+            _submit(args, plan, proposal, ledger)
+        else:
+            _recover(args, plan, ledger)
+    except PackageNotFoundError:
+        parser.exit(1, "Use the pinned research Runtime environment.\n")
+    except (EOFError, KeyboardInterrupt, GetPassWarning):
+        parser.exit(1, "Interrupted. Use recover if you already confirmed a submission.\n")
+    except AcknowledgementUnknown as error:
+        parser.exit(1, f"{error} Use recover with the same manifest.\n")
+    except (CampaignError, ReadinessError) as error:
+        parser.exit(1, f"{error}\n")
+    except (OSError, sqlite3.Error):
+        parser.exit(1, "Private state access failed. Use recover if dispatch might have started.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -278,7 +278,7 @@ def _bell_result(plan: dict, job) -> dict | None:
             "confidence_scope": "per_state_under_trusted_measurements_and_independent_shots"}
 
 
-def recover_bell(ledger, plan: dict, service, crn: str, dashboard_confirmed_ru=None) -> str:
+def recover_bell(ledger, plan: dict, service, crn: str, dashboard_confirmed_ru=None, *, as_displayed=False) -> str:
     """Lookup an existing workload after a new verified-instance check. No submission path."""
     digest = manifest_digest(plan)
     attempt = ledger.attempt(digest)
@@ -303,5 +303,5 @@ def recover_bell(ledger, plan: dict, service, crn: str, dashboard_confirmed_ru=N
         ledger.save_result(digest, job_id, result)
     if dashboard_confirmed_ru is None:
         return "result_saved_usage_pending"
-    ledger.settle(digest, job_id, job.metrics(), dashboard_confirmed_ru)
+    ledger.settle(digest, job_id, job.metrics(), dashboard_confirmed_ru, as_displayed=as_displayed)
     return "reconciled"

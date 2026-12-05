@@ -15,6 +15,7 @@ on:
       - scripts/plan_physical_campaign.py
       - scripts/plot_ghz_results.py
       - scripts/research_records.py
+      - scripts/run_physical_bell.py
       - scripts/run_bell_experiment.py
       - scripts/run_ghz_experiment.py
       - scripts/run_ising_experiment.py
@@ -29,6 +30,7 @@ on:
       - tests/test_ghz_experiment.py
       - tests/test_ising_experiment.py
       - tests/test_physical_campaign.py
+      - tests/test_run_physical_bell.py
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -77,6 +79,7 @@ jobs:
           tests.test_check_ibm_authentication tests.research_runtime_smoke tests.research_mitigation_smoke
           tests.test_ising_experiment tests.research_ising_smoke
           tests.test_physical_campaign tests.research_physical_smoke
+          tests.test_run_physical_bell
 
       - name: Generate and validate Bell records
         run: |
