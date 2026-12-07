@@ -384,6 +384,7 @@ class IncidentReadTests(unittest.TestCase):
         self.assertEqual(report["responses"][0]["http_status"], 403)
         self.assertEqual(report["instance_usage"], {"usage_consumed_seconds": 18})
         self.assertNotIn("fixture-private-error", json.dumps(report))
+        self.assertEqual(self.client._session.hooks["response"], [])
 
     def test_sdk_refuses_changed_active_instance_before_usage_or_report(self):
         def change_instance(**_kwargs):
@@ -408,6 +409,111 @@ class IncidentReadTests(unittest.TestCase):
             self.sdk_report()
         self.service.usage.assert_called_once_with()
         self.assertEqual(self.client._session.hooks["response"], [])
+
+    def test_sdk_refuses_replacement_client_with_same_instance(self):
+        replacement = Mock(_instance=CRN)
+
+        def replace_client(**_kwargs):
+            self.service._active_api_client = replacement
+            self.client._instance = "fixture-other-instance"
+            return {"count": 2, "offset": 0, "jobs": [{"id": "fixture-first", "created": NOW.isoformat()}]}
+
+        self.client.jobs_get.side_effect = replace_client
+        with self.assertRaisesRegex(campaign.CampaignError, "SDK client changed"):
+            self.sdk_report()
+        self.client.jobs_get.assert_called_once()
+        replacement.jobs_get.assert_not_called()
+        self.service.usage.assert_not_called()
+        self.assertEqual(self.client._session.hooks["response"], [])
+
+    def rest_report(self, endpoint, pages):
+        responses = iter(pages)
+
+        def read(path, _params, _crn, _bearer):
+            if path == endpoint:
+                return next(responses), {}
+            if path == "/jobs":
+                return {"count": 0, "offset": 0, "jobs": []}, {}
+            if path == "/workloads":
+                return {"total_count": 0, "workloads": []}, {}
+            return None, {}
+
+        with patch.object(incident, "_get", side_effect=read):
+            return incident.collect_incident(
+                self.plan, self.attempt, CRN, "fixture-token", NOW, time_source="local_reservation",
+            )
+
+    def test_rest_rejects_changed_counts_wrong_instance_time_and_stalled_cursors(self):
+        row = {"id": "fixture-first", "created": NOW.isoformat(), "backend": "fixture-unrelated"}
+        second = {**row, "id": "fixture-second"}
+        third = {**row, "id": "fixture-third"}
+        first_page = {"count": 2, "offset": 0, "jobs": [row]}
+        cursor = {"href": "https://untrusted.test/ignored?next=fixture-cursor"}
+        first_workload = {"total_count": 2, "workloads": [row], "next": cursor}
+        for endpoint, pages, coverage in (
+            ("jobs", [first_page, {"count": 1, "offset": 1, "jobs": []}], "inconsistent_pagination"),
+            ("jobs", [first_page, {"count": 3, "offset": 1, "jobs": [second, third]}], "inconsistent_pagination"),
+            ("jobs", [{"count": 1, "offset": 0, "jobs": [{**row, "instance": "fixture-wrong"}]}],
+             "invalid_or_duplicate_row"),
+            ("jobs", [{"count": 1, "offset": 0, "jobs": [{**row, "created": (NOW + timedelta(hours=2)).isoformat()}]}],
+             "row_outside_window"),
+            ("workloads", [first_workload, {"total_count": 1, "workloads": []}], "inconsistent_pagination"),
+            ("workloads", [first_workload, {"total_count": 3, "workloads": [second, third]}], "inconsistent_pagination"),
+            ("workloads", [first_workload, {"total_count": 2, "workloads": [], "next": cursor}], "no_page_progress"),
+            ("workloads", [{**first_workload, "total_count": 3},
+                           {"total_count": 3, "workloads": [second], "next": cursor}], "inconsistent_pagination"),
+            ("workloads", [{"total_count": 1, "workloads": [row], "next": {}}], "inconsistent_pagination"),
+        ):
+            with self.subTest(endpoint=endpoint, coverage=coverage):
+                report = self.rest_report(f"/{endpoint}", pages)
+                self.assertFalse(report[f"{endpoint}_listing_complete"])
+                self.assertEqual(report[f"{endpoint}_coverage"], coverage)
+                self.assertEqual(report["disposition"], "evidence_only")
+
+    def test_incident_reports_bound_counts_and_filter_historical_and_opaque_metadata(self):
+        row = {
+            "id": "saved-fixture", "created": NOW.isoformat(), "tags": [self.attempt["tag"]],
+            "backend": "fixture-secret-marker", "program": {"id": "fixture-account-marker"},
+            "mode": "fixture-mode-marker", "calibration_id": "fixture-calibration-marker",
+        }
+        self.attempt["diagnostic"] = {
+            "attempted_at": NOW.isoformat(), "phase": "http_status", "http_status": 403,
+            "extra": "fixture-diagnostic-marker",
+            "metadata": json.dumps({
+                "content_type": "html", "error_codes": [4, True, 10**200, 4],
+                "correlation_ids": {
+                    "cf-ray": "abcdef0123456789-ORD", "uber-trace-id": "fixture-malformed-trace",
+                    "authorization": "fixture-auth-marker",
+                },
+                "unlisted": "fixture-history-marker",
+            }),
+        }
+        self.client.jobs_get.side_effect = [
+            {"count": 2, "offset": 0, "jobs": [row]},
+            {"count": 10**200, "offset": 1, "jobs": []},
+        ]
+        sdk = self.sdk_report()
+        rest = self.rest_report("/jobs", [
+            {"count": 2, "offset": 0, "jobs": [row]},
+            {"count": 10**200, "offset": 1, "jobs": []},
+        ])
+        for report in (sdk, rest):
+            self.assertFalse(report["jobs_listing_complete"])
+            self.assertEqual(report["matching_job_ids"], ["saved-fixture"] if report is sdk else [])
+            stored = json.dumps(report)
+            self.assertNotIn(str(10**200), stored)
+            for value in (*[value for value in row.values() if isinstance(value, str) and value.endswith("-marker")],
+                          "fixture-account-marker", "fixture-diagnostic-marker", "fixture-auth-marker",
+                          "fixture-history-marker", "fixture-malformed-trace"):
+                self.assertNotIn(value, stored)
+            self.assertEqual(report["local_dispatch_evidence"], {
+                "attempted_at": NOW.isoformat(), "phase": "http_status", "http_status": 403,
+                "metadata": {"content_type": "html", "error_codes": [4],
+                             "correlation_ids": {"cf-ray": "abcdef0123456789-ORD"}},
+            })
+        self.assertEqual(sdk["candidate_jobs"][0]["backend_matches"], False)
+        self.assertEqual(rest["job_listing"][0]["executor_program"], False)
+        self.assertEqual(sdk["coverage"], "inconsistent_pagination")
 
     def test_time_window_pagination_and_exact_match_use_only_fixed_scope_gets(self):
         plan, _, _ = fixture()

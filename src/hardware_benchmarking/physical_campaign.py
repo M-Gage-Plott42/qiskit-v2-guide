@@ -62,8 +62,27 @@ class AcknowledgementUnknown(CampaignError):
         self.metadata = metadata or {}
 
 
+def sanitize_response_metadata(stored) -> dict:
+    """Keep only bounded evidence fields, including when exporting older records."""
+    stored = stored if isinstance(stored, dict) else {}
+    codes = stored.get("error_codes")
+    codes = codes[:18] if isinstance(codes, list) else []
+    ids = stored.get("correlation_ids")
+    ids = ids if isinstance(ids, dict) else {}
+    sanitized = {
+        "error_codes": list(dict.fromkeys(code for code in codes if type(code) is int and 0 <= code <= 999999)),
+        "correlation_ids": {
+            name: value for name, pattern in CORRELATION_HEADERS.items()
+            if isinstance(value := ids.get(name), str) and len(value) <= 128 and pattern.fullmatch(value)
+        },
+    }
+    if stored.get("content_type") in ("html", "json", "other"):
+        sanitized["content_type"] = stored["content_type"]
+    return sanitized
+
+
 def response_metadata(response, document=None) -> dict:
-    """Retain documented numeric error codes and bounded response identifiers."""
+    """Retain numeric error codes and bounded metadata from REST or SDK responses."""
     document = document if isinstance(document, dict) else {}
     errors = document.get("errors")
     entries = [document, document.get("error"), *(errors[:16] if isinstance(errors, list) else [])]
@@ -74,14 +93,14 @@ def response_metadata(response, document=None) -> dict:
             code = int(code)
         if type(code) is int and 0 <= code <= 999999 and code not in indicators:
             indicators.append(code)
+    get_header = getattr(response, "getheader", None)
+    if not callable(get_header):
+        get_header = getattr(response, "headers", {}).get
     metadata = {
         "error_codes": indicators,
-        "correlation_ids": {
-            name: value for name, pattern in CORRELATION_HEADERS.items()
-            if isinstance(value := response.getheader(name), str) and pattern.fullmatch(value)
-        },
+        "correlation_ids": {name: get_header(name) for name in CORRELATION_HEADERS},
     }
-    content_type = response.getheader("content-type")
+    content_type = get_header("content-type")
     if isinstance(content_type, str) and len(content_type) <= 256 and content_type.isascii() and content_type.isprintable():
         media_type = content_type.partition(";")[0].strip().lower()
         if media_type in ("text/html", "application/xhtml+xml"):
@@ -90,7 +109,7 @@ def response_metadata(response, document=None) -> dict:
             metadata["content_type"] = "json"
         elif re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", media_type):
             metadata["content_type"] = "other"
-    return metadata
+    return sanitize_response_metadata(metadata)
 
 
 def canonical_json(value) -> bytes:
@@ -442,7 +461,8 @@ class CampaignLedger:
                 raise CampaignError("This job is already bound to a different manifest.") from None
 
     def record_recovery_listing(self, digest: str, status: str, http_status=None) -> None:
-        if status not in ("complete", "failed", "invalid", "limit_reached", "candidate_not_listed"):
+        if status not in ("complete", "failed", "invalid", "limit_reached", "candidate_not_listed",
+                          "inconsistent_pagination", "invalid_or_duplicate_row", "no_page_progress", "page_limit"):
             raise CampaignError("Invalid recovery listing status.")
         code = http_status if type(http_status) is int and 100 <= http_status <= 599 else 0
         with self._transaction() as db:

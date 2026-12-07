@@ -17,10 +17,12 @@ from .measurements import circuit_fingerprint
 from .physical_campaign import (
     CampaignError, ID_PATTERN, STAGE_LIMITS, canonical_json, instance_fingerprint, manifest_digest, ru_units,
 )
+from .physical_listing import collect_listing
 
 
 CALIBRATION_MAX_AGE = timedelta(hours=48)
 NATIVE_ENTANGLERS = ("cx", "cz", "ecr")
+_RECOVERY_PAGE_LIMIT = 20
 
 
 def _number(value, low, high=float("inf")) -> bool:
@@ -255,10 +257,10 @@ def verified_binding(backend, crn: str, plan: dict, now: datetime) -> dict:
     }
 
 
-def _bell_result(plan: dict, job) -> dict | None:
+def _bell_result(plan: dict, job, read_job) -> dict | None:
     from qiskit_ibm_runtime.exceptions import IBMError, RuntimeJobFailureError
 
-    state = job.status()
+    state = read_job(job.status)
     if state not in ("DONE", "ERROR", "CANCELLED"):
         return None
     result = {
@@ -267,15 +269,19 @@ def _bell_result(plan: dict, job) -> dict | None:
         "bit_order": BIT_ORDER, "measurements": {}, "terminal_state": state,
     }
     try:
-        created = job.creation_date
+        created = read_job(lambda: job.creation_date)
         if isinstance(created, datetime) and created.utcoffset() is not None:
             result["job_created_utc"] = created.astimezone(UTC).isoformat()
+    except CampaignError:
+        raise
     except (IBMError, OSError, ValueError):
         pass
     if state != "DONE":
         return {**result, "outcome": "job_failed"}
     try:
-        returned = job.result()
+        returned = read_job(job.result)
+    except CampaignError:
+        raise
     except (IBMError, RuntimeJobFailureError, OSError):
         return {**result, "outcome": "unavailable"}
     except (TypeError, ValueError, KeyError):
@@ -308,30 +314,43 @@ def _bell_result(plan: dict, job) -> dict | None:
             "confidence_scope": "per_state_under_trusted_measurements_and_independent_shots"}
 
 
-def scoped_runtime_client(service, crn: str):
+def scoped_runtime_client(service, crn: str, *, expected=None):
     """Return the pinned SDK client only while the service is bound to this instance."""
     client = service._active_api_client
-    if client._instance != crn or service.active_instance() != crn:
+    if client._instance != crn or service.active_instance() != crn or service._active_api_client is not client:
         raise CampaignError("The SDK read requires the bound Open instance.")
+    if expected is not None and client is not expected:
+        raise CampaignError("The bound SDK client changed during recovery or diagnosis.")
     return client
 
 
-def _read_scoped_job(service, crn: str, job_id: str):
+def _read_scoped_job(service, client, crn: str, job_id: str):
     from qiskit_ibm_runtime.api.exceptions import RequestsApiError
 
     # Runtime 0.51 service.job() falls back to other instances after a 404.
-    client = scoped_runtime_client(service, crn)
+    if not isinstance(job_id, str) or not ID_PATTERN.fullmatch(job_id):
+        raise CampaignError("A saved job ID has an invalid format. Keep the reservation open.")
+    scoped_runtime_client(service, crn, expected=client)
     try:
-        raw = client.job_get(job_id, exclude_params=False)
+        # Keep the scoped SDK transport, but compare the original wire JSON.
+        # job_get() applies RuntimeDecoder, which rewrites Executor params.
+        endpoint = client._api.program_job(job_id)
+        raw = client._session.get(endpoint.get_url("self"), headers={"Accept": "application/json"}).json()
     except RequestsApiError as error:
-        if error.status_code == 404:
-            return None
-        raise CampaignError("The bound instance did not return the saved job by ID.") from None
+        status = "not_found" if error.status_code == 404 else "request_failed"
+        return status, None, None
+    except Exception:
+        return "request_failed", None, None
     finally:
-        scoped_runtime_client(service, crn)
+        scoped_runtime_client(service, crn, expected=client)
     if not isinstance(raw, dict) or raw.get("id") != job_id or raw.get("instance", crn) != crn:
-        raise CampaignError("The direct job response conflicts with the requested ID.")
-    return service._decode_job(raw), raw.get("params")
+        return "identity_mismatch", None, None
+    try:
+        return "returned", service._decode_job(raw), raw.get("params")
+    except Exception:
+        return "request_failed", None, None
+    finally:
+        scoped_runtime_client(service, crn, expected=client)
 
 
 def compare_executor_params(expected, returned) -> str:
@@ -379,32 +398,32 @@ def compare_executor_params(expected, returned) -> str:
     return "different"
 
 
-def _listed_jobs(ledger, service, crn, digest, tag):
+def _listed_jobs(ledger, service, client, crn, digest, tag):
     from qiskit_ibm_runtime.api.exceptions import RequestsApiError
 
-    try:
-        matches = service.jobs(limit=2, instance=crn, job_tags=[tag], include_mocks=False)
-    except Exception as error:
-        code = error.status_code if isinstance(error, RequestsApiError) else None
-        ledger.record_recovery_listing(digest, "failed", code)
-        return {}, "failed"
-    if not isinstance(matches, list):
-        ledger.record_recovery_listing(digest, "invalid")
-        return {}, "invalid"
-    status = "limit_reached" if len(matches) >= 2 else "complete"
-    jobs = {}
-    for job in matches[:2]:
+    code = None
+
+    def read_page(paging):
+        nonlocal code
+        scoped_runtime_client(service, crn, expected=client)
         try:
-            job_id = job.job_id()
-        except (AttributeError, TypeError):
-            job_id = None
-        if isinstance(job_id, str) and ID_PATTERN.fullmatch(job_id):
-            ledger.observe_candidate(digest, job_id, "tag_listing")
-            jobs[job_id] = job
-        elif status == "complete":
-            status = "invalid"
-    ledger.record_recovery_listing(digest, status)
-    return jobs, status
+            return client.jobs_get(limit=2, skip=paging["offset"], job_tags=[tag], include_mocks=False), {}
+        except Exception as error:
+            code = error.status_code if isinstance(error, RequestsApiError) else None
+            return None, {}
+        finally:
+            scoped_runtime_client(service, crn, expected=client)
+
+    rows, coverage = collect_listing(read_page, crn, page_size=2, page_limit=_RECOVERY_PAGE_LIMIT, stop_after=2)
+    ids = {row["id"] for row in rows}
+    for job_id in sorted(ids):
+        ledger.observe_candidate(digest, job_id, "tag_listing")
+    ledger.record_recovery_listing(digest, "failed" if coverage == "request_failed" else coverage, code)
+    return ids, coverage
+
+
+def _job_binding_matches(job, client, crn, job_id):
+    return job.job_id() == job_id and job.instance == crn and job._api_client is client
 
 
 def recover_bell(
@@ -420,6 +439,7 @@ def recover_bell(
         raise CampaignError("Recovery requires the exact Open instance from the private ledger.")
     if attempt["disposition"] == "not_admitted":
         raise CampaignError("This attempt was closed with independently confirmed nonadmission evidence.")
+    client = scoped_runtime_client(service, crn)
     direct_ids = {item["job_id"] for item in attempt["candidates"] if item["source"] in ("dispatch", "legacy", "ibm_support")}
     if attempt["job_id"]:
         direct_ids.add(attempt["job_id"])
@@ -428,46 +448,45 @@ def recover_bell(
             raise CampaignError("Supply one valid private job ID identified by IBM support.")
         ledger.observe_candidate(digest, support_candidate_id, "ibm_support")
         direct_ids.add(support_candidate_id)
-    direct_jobs, direct_params, lookup_conflicts = {}, {}, set()
-    for job_id in sorted(direct_ids):
-        try:
-            found = _read_scoped_job(service, crn, job_id)
-        except Exception:
-            ledger.observe_candidate(digest, job_id, "direct_lookup_failed")
-            lookup_conflicts.add(job_id)
-            continue
-        if found is not None:
-            direct_jobs[job_id], direct_params[job_id] = found
-    if service.active_instance() != crn:
-        raise CampaignError("The active Open instance changed during direct recovery.")
-    jobs, listing = _listed_jobs(ledger, service, crn, digest, attempt["tag"])
-    if service.active_instance() != crn:
-        raise CampaignError("The active Open instance changed during the recovery listing.")
+    def read_candidate(job_id):
+        status, job, params = _read_scoped_job(service, client, crn, job_id)
+        if status != "returned":
+            ledger.observe_candidate(digest, job_id, f"direct_{status}")
+        return status, job, params
+
+    direct = {job_id: read_candidate(job_id) for job_id in sorted(direct_ids)}
+    listed_ids, listing = _listed_jobs(ledger, service, client, crn, digest, attempt["tag"])
     if listing == "limit_reached":
         raise CampaignError("Multiple jobs or the listing limit prevent unique recovery. Keep the reservation open.")
-    listed_ids = set(jobs)
-    # A conflicting direct response cannot be replaced by a listing entry for that ID.
-    jobs = {job_id: job for job_id, job in jobs.items() if job_id not in lookup_conflicts}
-    jobs.update(direct_jobs)
-    coverage_complete = listing == "complete" and not lookup_conflicts
+    for job_id in sorted(listed_ids):
+        if job_id not in direct:
+            direct[job_id] = read_candidate(job_id)
+        elif direct[job_id][0] == "not_found":
+            ledger.observe_candidate(digest, job_id, "direct_404_listing_conflict")
+            direct[job_id] = read_candidate(job_id)
+    jobs = {job_id: (job, params) for job_id, (status, job, params) in direct.items() if status == "returned"}
+    coverage_complete = listing == "complete" and all(
+        status == "returned" or (status == "not_found" and job_id not in listed_ids)
+        for job_id, (status, _, _) in direct.items()
+    )
     if not jobs:
         if not coverage_complete:
             raise CampaignError("IBM did not return a usable recovery listing or direct match. Keep the reservation open.")
         raise CampaignError("No matching job is visible on the bound instance. Keep the reservation open.")
     verified = {}
-    for job_id, job in jobs.items():
+    for job_id, (job, params) in jobs.items():
         try:
             # RuntimeJobV2.backend() may poll or rediscover a missing backend.
             backend = job._backend if isinstance(job, RuntimeJobV2) else job.backend()
-            if job.job_id() != job_id or getattr(job, "instance", None) != crn:
+            if not _job_binding_matches(job, client, crn, job_id):
                 conflict = "identity_or_instance_mismatch"
             elif not isinstance(job.tags, list) or attempt["tag"] not in job.tags:
                 conflict = "tag_mismatch"
             elif job.primitive_id != "executor" or getattr(backend, "name", None) != attempt["backend"]:
                 conflict = "target_or_primitive"
-            elif compare_executor_params(
-                plan["payload"]["params"], direct_params[job_id] if job_id in direct_params else job.inputs,
-            ) == "different":
+            elif not isinstance(params, dict):
+                conflict = "verification_unavailable"
+            elif compare_executor_params(plan["payload"]["params"], params) == "different":
                 conflict = "payload_mismatch"
             else:
                 verified[job_id] = job
@@ -479,16 +498,27 @@ def recover_bell(
         ledger.observe_candidate(digest, job_id, conflict)
     if len(verified) != 1:
         raise CampaignError("No unique workload passed the instance, tag, target, primitive and payload checks.")
-    if service.active_instance() != crn:
-        raise CampaignError("The active Open instance changed during workload verification.")
     job_id, job = next(iter(verified.items()))
     if listing == "complete" and job_id not in listed_ids:
         # The tag listing omitted a verified job, so it cannot establish unique coverage.
         ledger.record_recovery_listing(digest, "candidate_not_listed")
         coverage_complete = False
+    def verify_scope():
+        scoped_runtime_client(service, crn, expected=client)
+        if not _job_binding_matches(job, client, crn, job_id):
+            raise CampaignError("The verified job binding changed during recovery.")
+
+    def read_job(operation):
+        verify_scope()
+        try:
+            return operation()
+        finally:
+            verify_scope()
+
+    verify_scope()
     ledger.bind_verified_job(digest, job_id)
     if attempt["result"] is None:
-        result = _bell_result(plan, job)
+        result = _bell_result(plan, job, read_job)
         if result is None:
             return "waiting_for_terminal_result" if coverage_complete else "waiting_for_terminal_result_incomplete"
         ledger.save_result(digest, job_id, result)
@@ -496,5 +526,6 @@ def recover_bell(
         return "result_saved_usage_pending" if coverage_complete else "result_saved_listing_incomplete"
     if not coverage_complete:
         raise CampaignError("Recovery coverage is incomplete. Keep the reservation open and defer billing reconciliation.")
-    ledger.settle(digest, job_id, job.metrics(), dashboard_confirmed_ru, as_displayed=as_displayed)
+    metrics = read_job(job.metrics)
+    ledger.settle(digest, job_id, metrics, dashboard_confirmed_ru, as_displayed=as_displayed)
     return "reconciled"
