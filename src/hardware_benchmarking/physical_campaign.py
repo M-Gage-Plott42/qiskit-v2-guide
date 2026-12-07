@@ -25,7 +25,16 @@ FRESHNESS = timedelta(minutes=5)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DIGEST_PATTERN = re.compile("[0-9a-f]{64}")
 ID_PATTERN = re.compile("[A-Za-z0-9_-]{1,128}")
-CORRELATION_HEADERS = ("x-request-id", "x-correlation-id", "x-global-transaction-id", "transaction-id")
+TRACE_ID = re.compile(r"[0-9a-f]{1,32}:[0-9a-f]{1,16}:[0-9a-f]{1,16}:[0-9a-f]{1,2}", re.IGNORECASE)
+EDGE_ID = re.compile(r"[0-9a-f]{16}(?:-[a-z]{3})?", re.IGNORECASE)
+CORRELATION_HEADERS = {
+    "x-request-id": ID_PATTERN,
+    "x-correlation-id": ID_PATTERN,
+    "x-global-transaction-id": ID_PATTERN,
+    "transaction-id": ID_PATTERN,
+    "uber-trace-id": TRACE_ID,
+    "cf-ray": EDGE_ID,
+}
 SUBMISSION_RESPONSE_TIMEOUT = 900
 OPEN_CRN = re.compile(r"crn:v1:bluemix:public:quantum-computing:us-east:a/[0-9a-f]{32}:[A-Za-z0-9-]+::")
 DISPATCH_PHASES = {
@@ -65,13 +74,23 @@ def response_metadata(response, document=None) -> dict:
             code = int(code)
         if type(code) is int and 0 <= code <= 999999 and code not in indicators:
             indicators.append(code)
-    return {
+    metadata = {
         "error_codes": indicators,
         "correlation_ids": {
-            name: value for name in CORRELATION_HEADERS
-            if isinstance(value := response.getheader(name), str) and ID_PATTERN.fullmatch(value)
+            name: value for name, pattern in CORRELATION_HEADERS.items()
+            if isinstance(value := response.getheader(name), str) and pattern.fullmatch(value)
         },
     }
+    content_type = response.getheader("content-type")
+    if isinstance(content_type, str) and len(content_type) <= 256 and content_type.isascii() and content_type.isprintable():
+        media_type = content_type.partition(";")[0].strip().lower()
+        if media_type in ("text/html", "application/xhtml+xml"):
+            metadata["content_type"] = "html"
+        elif re.fullmatch(r"application/(?:[a-z0-9!#$&^_.+-]+\+)?json", media_type):
+            metadata["content_type"] = "json"
+        elif re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", media_type):
+            metadata["content_type"] = "other"
+    return metadata
 
 
 def canonical_json(value) -> bytes:
@@ -198,10 +217,17 @@ def _attempt_evidence(db, attempt) -> dict:
     disposition = None
     if "nonadmissions" in tables:
         disposition = db.execute("SELECT evidence,closed_at FROM nonadmissions WHERE manifest=?", (digest,)).fetchone()
+    recovery_listings = []
+    if "recovery_listings" in tables:
+        recovery_listings = [dict(item) for item in db.execute(
+            "SELECT status,NULLIF(http_status,0) AS http_status FROM recovery_listings "
+            "WHERE manifest=? ORDER BY status,http_status", (digest,),
+        )]
     return {
         **row, "job_verified": bool(row.get("job_verified") or row["result"]),
         "diagnostic": {key: diagnostic[key] for key in diagnostic.keys() if key != "manifest"} if diagnostic else None,
-        "candidates": candidates, "disposition": "not_admitted" if disposition else None,
+        "candidates": candidates, "recovery_listings": recovery_listings,
+        "disposition": "not_admitted" if disposition else None,
     }
 
 
@@ -260,9 +286,12 @@ def approval_proposal(plans: list[dict]) -> dict:
 class CampaignLedger:
     """One owner-private ledger per instance. Outstanding attempts prevent more spend."""
 
-    def __init__(self, directory: Path):
-        self.path = private_directory(directory) / "campaign.sqlite3"
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    def __init__(self, directory: Path, *, create: bool = True):
+        self.path = private_directory(directory, create=create) / "campaign.sqlite3"
+        flags = os.O_RDWR | os.O_NOFOLLOW
+        if create:
+            flags |= os.O_CREAT
+        fd = os.open(self.path, flags, 0o600)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
@@ -301,10 +330,16 @@ class CampaignLedger:
                     manifest TEXT PRIMARY KEY, evidence TEXT NOT NULL, closed_at TEXT NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS recovery_listings (
+                    manifest TEXT NOT NULL, status TEXT NOT NULL, http_status INTEGER NOT NULL,
+                    PRIMARY KEY (manifest,status,http_status)
+                )
+            """)
 
     @contextmanager
     def _transaction(self):
-        with closing(sqlite3.connect(self.path, timeout=10, isolation_level=None)) as db:
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10, isolation_level=None)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -405,6 +440,13 @@ class CampaignLedger:
                 db.execute("UPDATE attempts SET job_id=?,job_verified=1 WHERE manifest=?", (job_id, digest))
             except sqlite3.IntegrityError:
                 raise CampaignError("This job is already bound to a different manifest.") from None
+
+    def record_recovery_listing(self, digest: str, status: str, http_status=None) -> None:
+        if status not in ("complete", "failed", "invalid", "limit_reached", "candidate_not_listed"):
+            raise CampaignError("Invalid recovery listing status.")
+        code = http_status if type(http_status) is int and 100 <= http_status <= 599 else 0
+        with self._transaction() as db:
+            db.execute("INSERT OR IGNORE INTO recovery_listings VALUES (?,?,?)", (digest, status, code))
 
     def close_not_admitted(self, digest: str, evidence: dict, approval: str, now: datetime) -> None:
         # The operator verifies the private authoritative record before confirming its digest.

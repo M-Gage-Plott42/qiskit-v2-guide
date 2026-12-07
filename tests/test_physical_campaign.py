@@ -242,6 +242,34 @@ class CampaignTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_response_metadata_classifies_content_and_bounds_vendor_traces(self):
+        from types import SimpleNamespace
+
+        headers = {
+            "uber-trace-id": "abcdef0123456789:0123abcd:0:1",
+            "cf-ray": "abcdef0123456789-ORD",
+            "content-type": "application/problem+json; charset=utf-8",
+            "x-request-id": "a" * 129,
+            "x-correlation-id": "fixture\r\nAuthorization",
+            "authorization": "Bearer fixture-secret",
+            "set-cookie": "private=fixture-cookie",
+        }
+        response = SimpleNamespace(getheader=headers.get)
+        document = {"error": {"code": "403", "message": "fixture private body"},
+                    "errors": [{"code": "9999999"}, {"code": True}, {"code": -1}, {"code": "034"}]}
+        self.assertEqual(campaign.response_metadata(response, document), {
+            "content_type": "json", "error_codes": [403, 34],
+            "correlation_ids": {"uber-trace-id": headers["uber-trace-id"], "cf-ray": headers["cf-ray"]},
+        })
+        headers.update({"uber-trace-id": "ff:not-hex:0:1", "cf-ray": "abcdef0123456789-fixture",
+                        "content-type": "text/html; charset=utf-8"})
+        self.assertEqual(campaign.response_metadata(response), {
+            "content_type": "html", "error_codes": [], "correlation_ids": {},
+        })
+        for malformed in ("text/html\r\nprivate", "text/html;" + "a" * 256, "invalid"):
+            headers["content-type"] = malformed
+            self.assertNotIn("content_type", campaign.response_metadata(response))
+
     def test_http_error_records_only_allowed_response_metadata(self):
         from unittest.mock import Mock
 

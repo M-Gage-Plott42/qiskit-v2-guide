@@ -20,6 +20,7 @@ from src.hardware_benchmarking.physical_campaign import (
     CampaignError,
     CampaignLedger,
     DISPATCH_PHASES,
+    ID_PATTERN,
     MICRO_RU,
     approval_proposal,
     dispatch_approved_bell,
@@ -29,7 +30,7 @@ from src.hardware_benchmarking.physical_campaign import (
     save_manifest,
     timestamp,
 )
-from src.hardware_benchmarking.physical_incident import collect_incident
+from src.hardware_benchmarking.physical_incident import collect_incident, collect_sdk_incident
 from src.hardware_benchmarking.physical_keyring import enroll_credentials, saved_credentials, validate_credentials
 
 
@@ -141,22 +142,23 @@ def _diagnose(args, plan) -> None:
         attempt_time = input("Approximate original attempt time (ISO 8601 with offset, e.g. 2026-01-15T19:30:00-05:00): ")
     center = timestamp(attempt_time.strip())
     key, crn = _credentials(plan, use_keyring=args.keyring)
-    bearer = _iam_token(key)
+    time_source = "local_reservation" if attempt_time == saved_time else "operator_estimate"
+
+    def reader(service, _backends):
+        if args.direct_rest:
+            return collect_incident(plan, attempt, crn, _iam_token(key), center, time_source=time_source)
+        return collect_sdk_incident(plan, attempt, crn, service, center, time_source=time_source)
+
     report = _read_open(
-        key, crn,
-        lambda _service, _backends: collect_incident(
-            plan, attempt, crn, bearer, center,
-            time_source="local_reservation" if attempt_time == saved_time else "operator_estimate",
-        ),
-        discover_backends=False,
+        key, crn, reader, discover_backends=False,
     )
     report_path = save_manifest(STATE_DIRECTORY / "incidents", report)
     print(f"Private incident report saved to {report_path}.")
-    print(f"Candidates: {report['candidate_count']}. Matching jobs: {len(report['matching_job_ids'])}.")
-    if not report["jobs_listing_complete"] or not report["workloads_listing_complete"] or any(
-        "failure" in receipt for receipt in report["responses"]
-    ) or report["detail_limit_reached"]:
-        print("Some evidence is incomplete. See the endpoint receipts in the private report.")
+    print(f"Candidates: {report['candidate_count']}. Correlating IDs in report: {len(report['matching_job_ids'])}.")
+    if (not report["jobs_listing_complete"] or not report.get("workloads_listing_complete", True)
+            or report.get("jobs_without_comparable_tags") or report.get("detail_limit_reached")
+            or any("failure" in receipt for receipt in report["responses"])):
+        print("Some evidence is incomplete. See the coverage and operation receipts in the private report.")
     print("This diagnostic cannot establish rejection or close the reservation. Keep the report private.")
 
 
@@ -211,6 +213,13 @@ def _submit(args, plan, proposal, ledger) -> None:
 
 def _recover(args, plan, ledger) -> None:
     attempt = ledger.attempt(args.manifest)
+    support_candidate_id = None
+    if args.support_candidate:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            support_candidate_id = getpass("One job ID identified by IBM support (hidden): ")
+        if not ID_PATTERN.fullmatch(support_candidate_id):
+            raise CampaignError("Supply one valid private job ID identified by IBM support.")
     key, crn = _credentials(plan, use_keyring=args.keyring)
     charge = None
     if args.reconcile:
@@ -224,12 +233,17 @@ def _recover(args, plan, ledger) -> None:
 
     status = _read_open(
         key, crn,
-        lambda service, _backends: recover_bell(ledger, plan, service, crn, charge, as_displayed=args.reconcile),
+        lambda service, _backends: recover_bell(
+            ledger, plan, service, crn, charge, as_displayed=args.reconcile,
+            support_candidate_id=support_candidate_id,
+        ),
         discover_backends=False,
     )
     attempt = ledger.attempt(args.manifest)
     print(f"Private job ID {attempt['job_id']}")
-    if status == "waiting_for_terminal_result":
+    if status in ("waiting_for_terminal_result_incomplete", "result_saved_listing_incomplete"):
+        print("Recovery coverage is incomplete. The reservation must stay open pending further evidence.")
+    if status in ("waiting_for_terminal_result", "waiting_for_terminal_result_incomplete"):
         print("Workload has not reached a terminal state. Return to recover after the dashboard shows completion.")
         return
 
@@ -262,8 +276,10 @@ def main() -> int:
             sub.add_argument("--show-private-tag", action="store_true", help="show the private recovery tag locally")
         if command == "recover":
             sub.add_argument("--reconcile", action="store_true", help="confirm the dashboard charge for the recovered job")
+            sub.add_argument("--support-candidate", action="store_true", help="prompt privately for one IBM support job ID")
         if command == "diagnose":
             sub.add_argument("--attempt-at", help="override the incident window center with an ISO 8601 time and offset")
+            sub.add_argument("--direct-rest", action="store_true", help="use the comparative GET-only REST diagnostic")
         if command == "close-not-admitted":
             sub.add_argument("--evidence", required=True, help="digest of the privately reviewed IBM evidence record")
         if command in ("submit", "recover", "diagnose"):
@@ -297,11 +313,12 @@ def main() -> int:
         if args.command == "diagnose":
             _diagnose(args, plan)
             return 0
-        ledger = CampaignLedger(STATE_DIRECTORY)
         if args.command == "submit":
-            _submit(args, plan, proposal, ledger)
+            _submit(args, plan, proposal, CampaignLedger(STATE_DIRECTORY))
         else:
-            _recover(args, plan, ledger)
+            if read_attempt_status(STATE_DIRECTORY, args.manifest) is None:
+                raise CampaignError("Recovery requires the original private ledger and a reserved attempt.")
+            _recover(args, plan, CampaignLedger(STATE_DIRECTORY, create=False))
     except PackageNotFoundError:
         parser.exit(1, "Use the pinned research Runtime environment.\n")
     except (EOFError, KeyboardInterrupt, GetPassWarning):

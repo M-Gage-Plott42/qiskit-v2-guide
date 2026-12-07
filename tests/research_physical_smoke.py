@@ -7,7 +7,8 @@ import socket
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 import sqlite3
 
@@ -22,12 +23,14 @@ from qiskit_ibm_runtime.executor_sampler.prepare import prepare
 from qiskit_ibm_runtime.fake_provider import FakeManilaV2
 from qiskit_ibm_runtime.quantum_program.params_converters import QUANTUM_PROGRAM_PARAMS_CONVERTERS
 from requests import Response, Session
+from requests.adapters import HTTPAdapter
 
 from scripts import plan_physical_campaign as planner
 from src.hardware_benchmarking.physical_bell import compare_executor_params, plan_bell, recover_bell, verified_binding
 from src.hardware_benchmarking.physical_campaign import (
     CampaignError, CampaignLedger, approval_proposal, instance_fingerprint, manifest_digest, post_job_once,
 )
+from src.hardware_benchmarking.physical_incident import collect_sdk_incident
 
 from tests.test_physical_campaign import CRN, NOW
 
@@ -171,6 +174,42 @@ class PhysicalBellTests(unittest.TestCase):
                 self.assertEqual(sdk_send.call_args.kwargs["timeout"], 900)
                 direct.sock.settimeout.assert_called_once_with(900)
 
+    def test_pinned_incident_sdk_uses_only_scoped_gets_and_observes_auth_scheme(self):
+        from tests.test_physical_campaign import fixture
+
+        plan, binding, quota = fixture()
+        proposal = approval_proposal([plan])
+        attempt = self.ledger.reserve(plan, proposal, manifest_digest(proposal), binding, quota, NOW)
+        service = object.__new__(QiskitRuntimeService)
+        sdk = RuntimeClient(ClientParameters(
+            "ibm_quantum_platform", "synthetic-key", url=IBM_QUANTUM_PLATFORM_API_URL, instance=CRN,
+        ))
+        sdk._session.auth.tm.get_token = Mock(return_value="synthetic-bearer")
+        service._active_api_client = sdk
+        requests = []
+
+        def respond(request, **kwargs):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.headers["Service-CRN"], CRN)
+            requests.append(urlsplit(request.url))
+            doc = {"count": 0, "offset": 0, "jobs": []} if len(requests) == 1 else {"usage_consumed_ru": 0.2}
+            response = Response()
+            response.status_code, response._content = 200, json.dumps(doc).encode()
+            response.request, response.url = request, request.url
+            return response
+
+        with patch.object(HTTPAdapter, "send", side_effect=respond):
+            report = collect_sdk_incident(plan, attempt, CRN, service, NOW, time_source="operator_estimate")
+        self.assertEqual([request.path for request in requests], ["/api/v1/jobs", "/api/v1/instances/usage"])
+        query = parse_qs(requests[0].query)
+        self.assertEqual(set(query), {"limit", "exclude_params", "created_after", "created_before"})
+        self.assertEqual(query["limit"], ["50"])
+        self.assertEqual(query["exclude_params"], ["true"])
+        self.assertEqual(report["authentication_schemes"], ["bearer"])
+        self.assertTrue(report["jobs_listing_complete"])
+        self.assertEqual(report["instance_usage"], {"usage_consumed_ru": 0.2})
+        self.assertNotIn("synthetic-bearer", json.dumps(report))
+
     def test_recovery_verifies_job_and_keeps_failed_control_observations(self):
         backend = SyntheticBoundTarget()
         plan = plan_bell([backend], CRN, now=NOW)
@@ -227,6 +266,9 @@ class PhysicalBellTests(unittest.TestCase):
         self.assertIn('"10":256', self.ledger.attempt(digest)["result"])
         self.assertNotIn("mock-id", self.ledger.attempt(digest)["result"])
         self.assertIsNone(self.ledger.attempt(digest)["usage"])
+        service._active_api_client._instance = CRN
+        service._active_api_client.job_get.return_value = {"id": "mock-id", "params": job.inputs}
+        service._decode_job.return_value = job
         job.metrics.return_value = {"usage": {"status": "complete", "value": 0.04, "unit": "resource_units"}}
         self.assertEqual(recover_bell(self.ledger, plan, service, CRN, 0.04), "reconciled")
         self.assertEqual(self.ledger.attempt(digest)["usage"], 40_000)
@@ -266,7 +308,7 @@ class PhysicalBellTests(unittest.TestCase):
         self.assertTrue(row["job_verified"])
         self.assertIn({"job_id": "wrong-id", "source": "legacy"}, row["candidates"])
         self.assertIn({"job_id": "wrong-id", "source": "payload_mismatch"}, row["candidates"])
-        service._active_api_client.job_get.assert_called_once_with("wrong-id", exclude_params=True)
+        service._active_api_client.job_get.assert_called_once_with("wrong-id", exclude_params=False)
         service.job.assert_not_called()
 
     def test_scoped_lookup_by_observed_id_can_bill_when_results_are_unavailable(self):
@@ -284,14 +326,22 @@ class PhysicalBellTests(unittest.TestCase):
         service.jobs.return_value = []
         service.active_instance.return_value = CRN
         service._active_api_client._instance = CRN
-        service._active_api_client.job_get.return_value = {"id": "saved-id"}
+        service._active_api_client.job_get.return_value = {"id": "saved-id", "params": plan["payload"]["params"]}
         job = Mock(instance=CRN, tags=[attempt["tag"]], primitive_id="executor", creation_date=NOW)
+        job.job_id.return_value = "saved-id"
         job.backend.return_value = backend
         job.status.return_value = "DONE"
         job.inputs = plan["payload"]["params"]
         job.result.side_effect = IBMRuntimeError("private upstream detail")
         job.metrics.return_value = {"usage": {"status": "complete", "value": 0.033, "unit": "resource_units"}}
         service._decode_job.return_value = job
+        with self.assertRaisesRegex(CampaignError, "coverage is incomplete"):
+            recover_bell(self.ledger, plan, service, CRN, "0.03", as_displayed=True)
+        pending = self.ledger.attempt(digest)
+        self.assertTrue(pending["job_verified"])
+        self.assertIsNone(pending["usage"])
+        self.assertIn({"status": "candidate_not_listed", "http_status": None}, pending["recovery_listings"])
+        service.jobs.return_value = [job]
         with self.assertRaisesRegex(CampaignError, "disagree"):
             recover_bell(self.ledger, plan, service, CRN, "0.04", as_displayed=True)
         self.assertEqual(recover_bell(self.ledger, plan, service, CRN, "0.03", as_displayed=True), "reconciled")
@@ -299,6 +349,95 @@ class PhysicalBellTests(unittest.TestCase):
         self.assertEqual((row["usage"], row["outcome"]), (33_000, "unavailable"))
         self.assertIn(NOW.isoformat(), row["result"])
         self.assertNotIn("private upstream detail", row["result"])
-        service._active_api_client.job_get.assert_called_with("saved-id", exclude_params=True)
+        service._active_api_client.job_get.assert_called_with("saved-id", exclude_params=False)
         service.job.assert_not_called()
         job.result.assert_called_once()
+
+    def _recovery_fixture(self):
+        from tests.test_physical_campaign import fixture
+
+        plan, binding, quota = fixture()
+        plan["target"]["calibration_utc"] = NOW.isoformat()
+        digest = manifest_digest(plan)
+        binding["manifest_sha256"] = digest
+        proposal = approval_proposal([plan])
+        attempt = self.ledger.reserve(plan, proposal, manifest_digest(proposal), binding, quota, NOW)
+        service = Mock()
+        service.active_instance.return_value = CRN
+        service._active_api_client._instance = CRN
+        service.jobs.side_effect = RequestsApiError("fixture upstream secret", status_code=403)
+        target = SimpleNamespace(name=attempt["backend"])
+        job = Mock(instance=CRN, tags=[attempt["tag"]], primitive_id="executor", creation_date=NOW)
+        job.job_id.return_value = "candidate-fixture"
+        job.backend.return_value = target
+        job.status.return_value = "ERROR"
+        job.inputs = plan["payload"]["params"]
+        raw = {"id": "candidate-fixture", "params": plan["payload"]["params"]}
+        service._active_api_client.job_get.return_value = raw
+        service._decode_job.return_value = job
+        return plan, digest, service, job, raw
+
+    def test_failed_listing_still_recovers_exact_saved_id_and_holds_reservation(self):
+        plan, digest, service, job, _raw = self._recovery_fixture()
+        self.ledger.observe_candidate(digest, "candidate-fixture", "dispatch")
+        with self.assertRaisesRegex(CampaignError, "coverage is incomplete"):
+            recover_bell(self.ledger, plan, service, CRN, "0.04", as_displayed=True)
+        row = self.ledger.attempt(digest)
+        self.assertTrue(row["job_verified"])
+        self.assertIsNone(row["usage"])
+        self.assertIsNone(row["disposition"])
+        self.assertEqual(row["recovery_listings"], [{"status": "failed", "http_status": 403}])
+        self.assertNotIn("fixture upstream secret", json.dumps(row))
+        self.assertLess(
+            service.mock_calls.index(call._active_api_client.job_get("candidate-fixture", exclude_params=False)),
+            service.mock_calls.index(call.jobs(
+                limit=2, instance=CRN, job_tags=[row["tag"]], include_mocks=False,
+            )),
+        )
+        job.metrics.assert_not_called()
+        service._run.assert_not_called()
+
+    def test_failed_listing_rejects_wrong_wire_or_decoded_identity_instance_and_payload(self):
+        plan, digest, service, job, raw = self._recovery_fixture()
+        self.ledger.observe_candidate(digest, "candidate-fixture", "dispatch")
+        for wire, decoded_id, instance in (
+            ({**raw, "id": "wrong-fixture"}, "candidate-fixture", CRN),
+            (raw, "wrong-fixture", CRN),
+            (raw, "candidate-fixture", "wrong-instance"),
+            ({**raw, "params": {}}, "candidate-fixture", CRN),
+        ):
+            with self.subTest(wire=wire, decoded_id=decoded_id, instance=instance):
+                service._active_api_client.job_get.return_value = wire
+                job.job_id.return_value = decoded_id
+                job.instance = instance
+                with self.assertRaisesRegex(CampaignError, "usable recovery listing|No unique workload"):
+                    recover_bell(self.ledger, plan, service, CRN)
+                self.assertIsNone(self.ledger.attempt(digest)["job_id"])
+        job.result.assert_not_called()
+        job.metrics.assert_not_called()
+        service._run.assert_not_called()
+
+    def test_support_candidate_cannot_bypass_validation_and_multiple_plausible_jobs(self):
+        plan, digest, service, job, _raw = self._recovery_fixture()
+        with self.assertRaisesRegex(CampaignError, "valid private job ID"):
+            recover_bell(self.ledger, plan, service, CRN, support_candidate_id="invalid id")
+        service._active_api_client.job_get.assert_not_called()
+        other = Mock(instance=CRN, tags=job.tags, primitive_id="executor")
+        other.job_id.return_value = "other-fixture"
+        other.backend.return_value = job.backend.return_value
+        other.inputs = job.inputs
+        service.jobs.side_effect = None
+        service.jobs.return_value = [other]
+        with self.assertRaisesRegex(CampaignError, "No unique workload"):
+            recover_bell(self.ledger, plan, service, CRN, support_candidate_id="candidate-fixture")
+        row = self.ledger.attempt(digest)
+        self.assertIn({"job_id": "candidate-fixture", "source": "ibm_support"}, row["candidates"])
+        self.assertIsNone(row["job_id"])
+        service.jobs.side_effect = RequestsApiError("fixture-private-error", status_code=403)
+        self.assertEqual(
+            recover_bell(self.ledger, plan, service, CRN, support_candidate_id="candidate-fixture"),
+            "result_saved_listing_incomplete",
+        )
+        self.assertTrue(self.ledger.attempt(digest)["job_verified"])
+        self.assertIsNone(self.ledger.attempt(digest)["usage"])
+        service._run.assert_not_called()

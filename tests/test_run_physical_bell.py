@@ -1,14 +1,18 @@
 """Exercise the actual operator CLI with synthetic private state and cloud boundaries."""
 
 from copy import deepcopy
+from datetime import timedelta
 from io import StringIO
 import json
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
+
+from qiskit_ibm_runtime.api.exceptions import RequestsApiError
 
 from scripts import run_physical_bell as cli
 from src.hardware_benchmarking import physical_campaign as campaign
@@ -104,6 +108,14 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("No dispatch attempt", output)
         self.assertFalse((self.directory / "campaign.sqlite3").exists())
 
+    def test_recovery_without_original_ledger_refuses_before_credentials(self):
+        code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("recover", "--support-candidate")
+        self.assertEqual(code, 1)
+        self.assertIn("original private ledger", output)
+        self.assertFalse((self.directory / "campaign.sqlite3").exists())
+        for action in (credentials, iam, reader, dispatch):
+            action.assert_not_called()
+
     def test_diagnose_uses_keyring_and_saves_evidence_without_writing_the_ledger(self):
         ledger = campaign.CampaignLedger(self.directory)
         row = ledger.reserve(self.plan, campaign.approval_proposal([self.plan]), self.proposal,
@@ -112,7 +124,9 @@ class OperatorTests(unittest.TestCase):
         report = {"candidate_count": 0, "matching_job_ids": [], "jobs_listing_complete": True,
                   "workloads_listing_complete": False, "responses": [], "detail_limit_reached": False}
         with patch.object(cli, "collect_incident", return_value=report) as collect:
-            code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("diagnose", "--keyring")
+            code, output, credentials, iam, reader, _verify, dispatch = self.run_cli(
+                "diagnose", "--keyring", "--direct-rest",
+            )
         self.assertEqual(code, 0)
         self.assertIn("Some evidence is incomplete", output)
         self.assertIn("cannot establish rejection", output)
@@ -126,6 +140,45 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(saved.read_bytes()), report)
         self.assertEqual(ledger.path.read_bytes(), before)
+
+    def test_diagnose_defaults_to_sdk_without_custom_iam_or_ledger_writes(self):
+        ledger = campaign.CampaignLedger(self.directory)
+        ledger.reserve(self.plan, campaign.approval_proposal([self.plan]), self.proposal,
+                       self.binding, self.quota, NOW)
+        before = ledger.path.read_bytes()
+        report = {"candidate_count": 0, "matching_job_ids": [], "jobs_listing_complete": True, "responses": []}
+        with patch.object(cli, "collect_sdk_incident", return_value=report) as collect:
+            code, output, credentials, iam, reader, _verify, dispatch = self.run_cli("diagnose", "--keyring")
+        self.assertEqual(code, 0)
+        self.assertIn("cannot establish rejection", output)
+        args = collect.call_args.args
+        self.assertEqual(args[:3], (self.plan, ledger.attempt(self.manifest), CRN))
+        self.assertIs(args[3].jobs, self.sdk_jobs)
+        self.assertEqual(args[4], NOW)
+        credentials.assert_called_once_with(self.plan, use_keyring=True)
+        reader.assert_called_once()
+        iam.assert_not_called()
+        dispatch.assert_not_called()
+        self.assertEqual(ledger.path.read_bytes(), before)
+
+    def test_recover_prompts_for_support_candidate_without_echoing_it(self):
+        ledger = campaign.CampaignLedger(self.directory)
+        ledger.reserve(self.plan, campaign.approval_proposal([self.plan]), self.proposal,
+                       self.binding, self.quota, NOW)
+        with (
+            patch.object(cli, "getpass", return_value="support-fixture") as prompt,
+            patch.object(cli, "recover_bell", return_value="waiting_for_terminal_result_incomplete") as recover,
+        ):
+            code, output, _credentials, iam, _reader, _verify, dispatch = self.run_cli(
+                "recover", "--support-candidate", "--keyring",
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("coverage is incomplete", output)
+        self.assertNotIn("support-fixture", output)
+        prompt.assert_called_once()
+        self.assertEqual(recover.call_args.kwargs["support_candidate_id"], "support-fixture")
+        iam.assert_not_called()
+        dispatch.assert_not_called()
 
     def test_nonadmission_cli_refuses_diagnostic_observations_even_with_confirmation(self):
         ledger = campaign.CampaignLedger(self.directory)
@@ -254,7 +307,7 @@ class OperatorTests(unittest.TestCase):
             self.assertEqual(code, 0)
             recover.assert_called_once()
             self.assertEqual(recover.call_args.args[-1], "0.03")
-            self.assertEqual(recover.call_args.kwargs, {"as_displayed": True})
+            self.assertEqual(recover.call_args.kwargs, {"as_displayed": True, "support_candidate_id": None})
             self.assertIn("control_failed", output)
             reader.assert_called_once()
             self.assertEqual(reader.call_args.kwargs, {"discover_backends": False})
@@ -263,6 +316,99 @@ class OperatorTests(unittest.TestCase):
 
 
 class IncidentReadTests(unittest.TestCase):
+    def setUp(self):
+        self.plan, _, _ = fixture()
+        self.attempt = {
+            "instance": self.plan["instance_fingerprint"], "manifest": campaign.manifest_digest(self.plan),
+            "backend": self.plan["target"]["backend"], "tag": "fixture-tag", "job_id": "saved-fixture", "candidates": [],
+        }
+        self.client = Mock(_instance=CRN, _session=SimpleNamespace(hooks={"response": []}))
+        self.service = Mock(_active_api_client=self.client)
+        self.service.active_instance.return_value = CRN
+        self.service.usage.return_value = {"usage_consumed_seconds": 18}
+
+    def sdk_report(self):
+        with patch.object(socket.socket, "connect", side_effect=AssertionError("network forbidden")):
+            return incident.collect_sdk_incident(
+                self.plan, self.attempt, CRN, self.service, NOW, time_source="local_reservation",
+            )
+
+    def test_sdk_pages_without_tag_filter_and_preserves_usage_period_and_units(self):
+        def page(**kwargs):
+            offset = kwargs["skip"]
+            scheme = ["Bearer", "apikey"][offset]
+            for hook in self.client._session.hooks["response"]:
+                hook(SimpleNamespace(request=SimpleNamespace(headers={"Authorization": f"{scheme} fixture-secret"})))
+            row = {"id": ["saved-fixture", "tagged-fixture"][offset], "created": NOW.isoformat(),
+                   "tags": [[], ["fixture-tag"]][offset], "user_id": "fixture-account", "params": "fixture-payload"}
+            return {"count": 2, "offset": offset, "jobs": [row]}
+
+        self.client.jobs_get.side_effect = page
+        start = NOW - timedelta(hours=1)
+        self.service.usage.return_value = {
+            "usage_consumed_seconds": 18, "usage_limit_ru": 10, "instance_id": "fixture-instance",
+            "usage_period": {"start_time": start.isoformat(), "end_time": NOW.isoformat()},
+        }
+        report = self.sdk_report()
+        self.assertTrue(report["jobs_listing_complete"])
+        self.assertEqual(report["matching_job_ids"], ["tagged-fixture"])
+        self.assertEqual(report["saved_ids_not_listed"], [])
+        self.assertEqual(report["authentication_schemes"], ["apikey", "bearer"])
+        self.assertEqual(report["instance_usage"], {
+            "usage_consumed_seconds": 18, "usage_limit_ru": 10,
+            "usage_period": {"start_time": start.isoformat(), "end_time": NOW.isoformat()},
+        })
+        for offset, call in enumerate(self.client.jobs_get.call_args_list):
+            self.assertEqual(call.kwargs, {"skip": offset, "limit": 50, "created_after": start,
+                                           "created_before": NOW + timedelta(hours=1), "include_mocks": False})
+        self.assertEqual(self.client.jobs_get.call_count, 2)
+        self.service.usage.assert_called_once_with()
+        self.service.jobs.assert_not_called()
+        self.assertEqual(self.client._session.hooks["response"], [])
+        for private in (CRN, "fixture-account", "fixture-payload", "fixture-secret", "fixture-instance"):
+            self.assertNotIn(private, json.dumps(report))
+
+    def test_sdk_distinguishes_complete_empty_denial_and_stalled_or_capped_pages(self):
+        self.client.jobs_get.return_value = {"count": 0, "offset": 0, "jobs": []}
+        self.assertTrue(self.sdk_report()["jobs_listing_complete"])
+        self.client.jobs_get.return_value = {"count": 1, "offset": 0, "jobs": []}
+        self.assertEqual(self.sdk_report()["coverage"], "no_page_progress")
+        self.client.jobs_get.return_value = {
+            "count": 2, "offset": 0, "jobs": [{"id": "candidate-a", "created": NOW.isoformat()}],
+        }
+        with patch.object(incident, "_PAGE_LIMIT", 1):
+            self.assertEqual(self.sdk_report()["coverage"], "page_limit")
+        self.client.jobs_get.side_effect = RequestsApiError("fixture-private-error", status_code=403)
+        report = self.sdk_report()
+        self.assertEqual(report["coverage"], "request_failed")
+        self.assertEqual(report["responses"][0]["http_status"], 403)
+        self.assertEqual(report["instance_usage"], {"usage_consumed_seconds": 18})
+        self.assertNotIn("fixture-private-error", json.dumps(report))
+
+    def test_sdk_refuses_changed_active_instance_before_usage_or_report(self):
+        def change_instance(**_kwargs):
+            self.service.active_instance.return_value = "wrong-instance"
+            return {"count": 0, "offset": 0, "jobs": []}
+
+        self.client.jobs_get.side_effect = change_instance
+        with self.assertRaisesRegex(campaign.CampaignError, "bound Open instance"):
+            self.sdk_report()
+        self.service.usage.assert_not_called()
+        self.assertEqual(self.client._session.hooks["response"], [])
+
+        def change_during_usage():
+            self.service.active_instance.return_value = "wrong-instance"
+            return {"usage_consumed_ru": 0.1}
+
+        self.service.active_instance.return_value = CRN
+        self.client.jobs_get.side_effect = None
+        self.client.jobs_get.return_value = {"count": 0, "offset": 0, "jobs": []}
+        self.service.usage.side_effect = change_during_usage
+        with self.assertRaisesRegex(campaign.CampaignError, "bound Open instance"):
+            self.sdk_report()
+        self.service.usage.assert_called_once_with()
+        self.assertEqual(self.client._session.hooks["response"], [])
+
     def test_time_window_pagination_and_exact_match_use_only_fixed_scope_gets(self):
         plan, _, _ = fixture()
         tag = "fixture-private-tag"

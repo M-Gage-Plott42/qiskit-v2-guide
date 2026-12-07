@@ -9,7 +9,7 @@ from math import isfinite
 import re
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from .physical_bell import compare_executor_params
+from .physical_bell import compare_executor_params, scoped_runtime_client
 from .physical_campaign import (
     CampaignError, ID_PATTERN, instance_fingerprint, manifest_digest, response_metadata, timestamp,
 )
@@ -18,6 +18,7 @@ from .physical_campaign import (
 _LIST_PATHS = {"/instance", "/jobs", "/workloads", "/tags", "/instances/usage"}
 _JOB_PATH = re.compile(r"/jobs/[A-Za-z0-9_-]{1,128}(?:/metrics)?")
 _PAGE_LIMIT = 20
+_PAGE_SIZE = 50
 _DETAIL_LIMIT = 20
 _BODY_LIMIT = 2_097_152
 
@@ -135,12 +136,148 @@ def _listing(read, endpoint, window, tag):
     return entries, False
 
 
-def collect_incident(plan, attempt, crn, bearer, center, *, time_source) -> dict:
-    """Report evidence and coverage. This function cannot mutate the campaign ledger."""
+def _verify_attempt(plan, attempt, crn):
     digest = manifest_digest(plan)
     if (instance_fingerprint(crn) != attempt["instance"] or attempt["manifest"] != digest
             or plan["instance_fingerprint"] != attempt["instance"] or not _identifier(attempt["tag"])):
         raise CampaignError("The diagnostic requires the exact instance, manifest and saved tag.")
+    return digest
+
+
+def _saved_ids(attempt):
+    ids = {item["job_id"] for item in attempt["candidates"] if _identifier(item["job_id"])}
+    if _identifier(attempt["job_id"]):
+        ids.add(attempt["job_id"])
+    return ids
+
+
+def _instance_usage(usage):
+    if not isinstance(usage, dict):
+        return {}
+    fields = (
+        "usage_consumed_ru", "usage_limit_ru", "usage_allocation_ru", "usage_remaining_ru",
+        "usage_consumed_seconds", "usage_limit_seconds", "usage_allocation_seconds", "usage_remaining_seconds",
+    )
+    summary = {
+        key: value for key in fields
+        if type(value := usage.get(key)) in (int, float) and 0 <= value <= 1e12
+    }
+    if isinstance(period := usage.get("usage_period"), dict):
+        summary["usage_period"] = {
+            key: value.isoformat() for key in ("start_time", "end_time")
+            if (value := _time(period.get(key))) is not None
+        }
+    return summary
+
+
+def _sdk_listing(read, start, end, crn, tag):
+    rows, seen, total = [], set(), None
+    for _ in range(_PAGE_LIMIT):
+        offset = len(rows)
+        page, receipt = read(
+            "jobs", limit=_PAGE_SIZE, skip=offset, created_after=start, created_before=end, include_mocks=False,
+        )
+        if page is None:
+            return rows, "request_failed"
+        count, listed = page.get("count"), page.get("jobs")
+        if (type(count) is not int or type(page.get("offset")) is not int or page["offset"] != offset
+                or not isinstance(listed, list) or len(listed) > _PAGE_SIZE
+                or count < offset + len(listed) or (total is not None and total != count)):
+            receipt["failure"] = "inconsistent_pagination"
+            return rows, "inconsistent_pagination"
+        total = count
+        receipt.update(count=count, rows=len(listed))
+        for item in listed:
+            if (not isinstance(item, dict) or not _identifier(job_id := item.get("id")) or job_id in seen
+                    or item.get("instance", crn) != crn
+                    or (created := _time(item.get("created"))) is None or not start <= created <= end):
+                receipt["failure"] = "invalid_or_duplicate_row"
+                return rows, "invalid_or_duplicate_row"
+            seen.add(job_id)
+            fields = _job_fields(item, tag)
+            tags = item.get("tags")
+            fields["tag_comparable"] = isinstance(tags, list) and all(isinstance(entry, str) for entry in tags)
+            rows.append(fields)
+        if len(rows) == total:
+            return rows, "complete"
+        if not listed:
+            receipt["failure"] = "no_page_progress"
+            return rows, "no_page_progress"
+    return rows, "page_limit"
+
+
+def collect_sdk_incident(plan, attempt, crn, service, center, *, time_source) -> dict:
+    """Collect scoped SDK listing and usage evidence without touching the ledger."""
+    from qiskit_ibm_runtime.api.exceptions import RequestsApiError
+
+    digest = _verify_attempt(plan, attempt, crn)
+    client = scoped_runtime_client(service, crn)
+    receipts, schemes = [], set()
+    hooks = getattr(getattr(client, "_session", None), "hooks", None)
+    response_hooks = hooks.get("response") if isinstance(hooks, dict) else None
+
+    def observe(response, *args, **kwargs):
+        # Requests exposes the prepared request. Keep only the known scheme.
+        header = getattr(response.request, "headers", {}).get("Authorization", "")
+        if isinstance(header, str) and header[:7].lower() in ("bearer ", "apikey "):
+            schemes.add(header[:6].lower())
+
+    def read(operation, **parameters):
+        scoped_runtime_client(service, crn)
+        receipt = {"operation": operation, "observed_at": datetime.now(UTC).isoformat()}
+        if operation == "jobs":
+            receipt["offset"] = parameters["skip"]
+        receipts.append(receipt)
+        try:
+            data = client.jobs_get(**parameters) if operation == "jobs" else service.usage()
+            if isinstance(data, dict):
+                return data, receipt
+            receipt["failure"] = "response_schema"
+        except Exception as error:
+            receipt["failure"] = "sdk_request_failed"
+            if isinstance(error, RequestsApiError) and type(error.status_code) is int and 100 <= error.status_code <= 599:
+                receipt["http_status"] = error.status_code
+        finally:
+            scoped_runtime_client(service, crn)
+        return None, receipt
+
+    start, end = center - timedelta(hours=1), center + timedelta(hours=1)
+    if isinstance(response_hooks, list):
+        response_hooks.append(observe)
+    try:
+        # Runtime 0.51 jobs() hides the service count and can retry internally
+        # without offset progress. Use its same SDK client for single-page reads.
+        rows, coverage = _sdk_listing(read, start, end, crn, attempt["tag"])
+        raw_usage, usage_receipt = read("usage")
+    finally:
+        if isinstance(response_hooks, list):
+            response_hooks.remove(observe)
+    usage = _instance_usage(raw_usage)
+    if not any(key.startswith("usage_consumed_") for key in usage):
+        usage_receipt.setdefault("failure", "usage_consumption_unavailable")
+    saved_ids = _saved_ids(attempt)
+    candidates = [
+        row for row in rows if row["id"] in saved_ids or row["exact_tag"]
+        or (row.get("backend") in (None, attempt["backend"]) and row.get("program") in (None, "executor"))
+    ]
+    return {
+        "schema_version": 1, "kind": "bell_incident_sdk_observations", "manifest_sha256": digest,
+        "instance_fingerprint": attempt["instance"],
+        "window": {"created_after": start.isoformat(), "created_before": end.isoformat()},
+        "time_source": time_source, "local_dispatch_evidence": attempt.get("diagnostic"),
+        "authentication_schemes": sorted(schemes) or ["unobserved"],
+        "jobs_listing_complete": coverage == "complete", "coverage": coverage,
+        "listed_jobs": len(rows), "jobs_without_comparable_tags": sum(not row["tag_comparable"] for row in rows),
+        "candidate_count": len(candidates), "candidate_jobs": candidates,
+        "saved_ids_not_listed": sorted(saved_ids - {row["id"] for row in rows}),
+        "matching_job_ids": [row["id"] for row in candidates if row["exact_tag"]],
+        "instance_usage": usage, "disposition": "evidence_only", "responses": receipts,
+    }
+
+
+def collect_incident(plan, attempt, crn, bearer, center, *, time_source) -> dict:
+    """Report direct REST evidence without touching the campaign ledger."""
+    digest = _verify_attempt(plan, attempt, crn)
     if not isinstance(bearer, str) or not bearer or any(character.isspace() for character in bearer):
         raise CampaignError("The diagnostic requires an ephemeral bearer token.")
     receipts = []
@@ -162,16 +299,8 @@ def collect_incident(plan, attempt, crn, bearer, center, *, time_source) -> dict
     if tags is not None and isinstance(tags.get("tags"), list):
         receipt["exact_tag"] = attempt["tag"] in tags["tags"]
     usage, receipt = read("/instances/usage")
-    if usage is not None:
-        for key in ("usage_consumed_ru", "usage_limit_ru", "usage_allocation_ru"):
-            if type(usage.get(key)) in (int, float) and 0 <= usage[key] <= 1e12:
-                receipt[key] = usage[key]
-        if isinstance(period := usage.get("usage_period"), dict):
-            receipt["usage_period"] = {key: value.isoformat() for key in ("start_time", "end_time")
-                                       if (value := _time(period.get(key))) is not None}
-    saved_ids = {item["job_id"] for item in attempt["candidates"] if _identifier(item["job_id"])}
-    if _identifier(attempt["job_id"]):
-        saved_ids.add(attempt["job_id"])
+    receipt.update(_instance_usage(usage))
+    saved_ids = _saved_ids(attempt)
     listed_ids = {
         item["id"] for item in jobs + workloads if "id" in item and item.get("mode", "job") == "job"
         and (item["exact_tag"] or (
@@ -205,6 +334,7 @@ def collect_incident(plan, attempt, crn, bearer, center, *, time_source) -> dict
     return {
         "schema_version": 1, "kind": "bell_incident_observations", "manifest_sha256": digest,
         "instance_fingerprint": attempt["instance"], "window": window, "time_source": time_source,
+        "authentication_schemes": ["bearer"],
         "local_dispatch_evidence": attempt.get("diagnostic"),
         "jobs_listing_complete": jobs_complete, "workloads_listing_complete": workloads_complete,
         "candidate_count": len(candidates), "detail_limit_reached": len(candidates) > _DETAIL_LIMIT,
