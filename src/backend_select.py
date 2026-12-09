@@ -8,7 +8,7 @@ This module intentionally avoids hardcoded backend names and supports:
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, List
 
@@ -28,8 +28,8 @@ class RuntimeConfig:
     """Configuration values used to initialize ``QiskitRuntimeService``."""
 
     channel: str = "ibm_quantum_platform"
-    token: str | None = None
-    instance: str | None = None
+    token: str | None = field(default=None, repr=False)
+    instance: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, dotenv_path: str | Path | None = None) -> "RuntimeConfig":
@@ -83,62 +83,72 @@ def _is_placeholder(value: str | None) -> bool:
 def _runtime_service_class() -> Any:
     try:
         from qiskit_ibm_runtime import QiskitRuntimeService  # pylint: disable=import-outside-toplevel
-    except Exception as exc:  # noqa: BLE001
-        raise MissingCredentialsError(
-            "qiskit-ibm-runtime is not installed. Install it to run the IBM Runtime smoke test."
-        ) from exc
-    return QiskitRuntimeService
+        return QiskitRuntimeService
+    except Exception:  # noqa: BLE001
+        pass
+    raise MissingCredentialsError(
+        "Could not import qiskit-ibm-runtime. Check the optional Runtime installation."
+    )
 
 
-def initialize_service(config: RuntimeConfig | None = None) -> Any:
-    """Initialize Runtime service safely.
+def legacy_hardware_smoke_enabled() -> bool:
+    """Check the explicit process opt-in for the two legacy cloud notebooks."""
+    return os.environ.get("QISKIT_ENABLE_LEGACY_HARDWARE_SMOKE") == "1"
 
-    Precedence:
-    1) If process/.env credentials are present and non-placeholder, use them.
-    2) Otherwise try existing saved account with ``QiskitRuntimeService()``.
-    """
 
+def initialize_service(config: RuntimeConfig | None = None, *, allow_saved_account: bool = True) -> Any:
+    """Use explicit credentials or the saved account when fallback is allowed."""
     cfg = config or RuntimeConfig.from_env()
-    token = _clean(cfg.token)
-    instance = _clean(cfg.instance)
-
-    has_env_credentials = bool(token and instance)
-    env_credentials_usable = has_env_credentials and not (_is_placeholder(token) or _is_placeholder(instance))
+    cfg = RuntimeConfig(channel=cfg.channel, token=_clean(cfg.token), instance=_clean(cfg.instance))
+    explicit_credentials = all(value and not _is_placeholder(value) for value in (cfg.token, cfg.instance))
+    if not explicit_credentials and not allow_saved_account:
+        raise MissingCredentialsError(
+            "Supply both QISKIT_IBM_TOKEN and QISKIT_IBM_INSTANCE through the process environment "
+            "or repository-root .env. This path requires an explicit instance."
+        )
 
     runtime_service_cls = _runtime_service_class()
 
-    if env_credentials_usable:
+    # SDK exceptions can include credential text. Raise after the handler so the
+    # replacement error has no SDK exception or traceback attached.
+    if explicit_credentials:
         try:
-            return runtime_service_cls(channel=cfg.channel, token=token, instance=instance)
-        except Exception as exc:  # noqa: BLE001
-            raise MissingCredentialsError(
-                "Could not initialize IBM Runtime from supplied credentials. "
-                "Check explicit RuntimeConfig values, or QISKIT_IBM_TOKEN/QISKIT_IBM_INSTANCE "
-                "in the process environment and repository-root .env. "
-                "Nonempty process environment values take precedence over .env values."
-            ) from exc
+            return runtime_service_cls(channel=cfg.channel, token=cfg.token, instance=cfg.instance)
+        except Exception:  # noqa: BLE001
+            pass
+        raise MissingCredentialsError(
+            "Could not initialize IBM Runtime from supplied credentials. "
+            "Check explicit RuntimeConfig values, or QISKIT_IBM_TOKEN/QISKIT_IBM_INSTANCE "
+            "in the process environment and repository-root .env. "
+            "Nonempty process environment values take precedence over .env values."
+        )
 
     try:
         return runtime_service_cls()
-    except Exception as exc:  # noqa: BLE001
-        raise MissingCredentialsError(
-            "No usable IBM Runtime credentials found. Set QISKIT_IBM_TOKEN and "
-            "QISKIT_IBM_INSTANCE in .env, "
-            "or save an account locally. For no-account testing, run "
-            "notebooks/00_local_statevector_smoke.ipynb and notebooks/01_local_aer_smoke.ipynb."
-        ) from exc
+    except Exception:  # noqa: BLE001
+        pass
+    raise MissingCredentialsError(
+        "No usable IBM Runtime credentials found. Set QISKIT_IBM_TOKEN and "
+        "QISKIT_IBM_INSTANCE in .env, "
+        "or save an account locally. For no-account testing, run "
+        "notebooks/00_local_statevector_smoke.ipynb and notebooks/01_local_aer_smoke.ipynb."
+    )
 
 
 def list_candidate_backends(service: Any, min_num_qubits: int = 5) -> List[object]:
     """Return available non-simulator operational backends."""
 
-    return list(
-        service.backends(
-            simulator=False,
-            operational=True,
-            min_num_qubits=min_num_qubits,
+    try:
+        return list(
+            service.backends(
+                simulator=False,
+                operational=True,
+                min_num_qubits=min_num_qubits,
+            )
         )
-    )
+    except Exception:  # noqa: BLE001
+        pass
+    raise BackendSelectionError("Could not list operational IBM Runtime hardware backends.")
 
 
 def select_least_busy_backend(service: Any, min_num_qubits: int = 5) -> object:
@@ -157,8 +167,9 @@ def select_least_busy_backend(service: Any, min_num_qubits: int = 5) -> object:
             operational=True,
             min_num_qubits=min_num_qubits,
         )
-    except Exception as exc:  # noqa: BLE001
-        raise BackendSelectionError("Failed to select least-busy backend from candidates.") from exc
+    except Exception:  # noqa: BLE001
+        pass
+    raise BackendSelectionError("Failed to select least-busy backend from candidates.")
 
 
 def summarize_backends(backends: Iterable[object], limit: int = 10) -> List[str]:
@@ -166,7 +177,7 @@ def summarize_backends(backends: Iterable[object], limit: int = 10) -> List[str]
 
     lines: List[str] = []
     for backend in list(backends)[:limit]:
-        name = getattr(backend, "name", str(backend))
+        name = getattr(backend, "name", "unknown")
         qubits = getattr(backend, "num_qubits", "?")
         pending = "?"
         try:

@@ -101,7 +101,7 @@ This is the default smoke path for reproducibility and debugging.
    - `QISKIT_IBM_CHANNEL=ibm_quantum_platform`
 4. Legacy aliases (`API_KEY`, `INSTANCE`, `CHANNEL`) are also accepted for compatibility.
 5. Never commit `.env` or real credentials.
-6. Run `notebooks/02_ibm_runtime_smoke.ipynb` only when intending to submit a hardware job.
+6. Keep the process flag `QISKIT_ENABLE_LEGACY_HARDWARE_SMOKE` unset for offline work and read-only account verification. A separately authorized legacy cloud smoke run requires the exact process value `1`. Both cloud notebooks check the flag before account access and submission. A value in `.env` has no effect on this flag.
 7. Use current IBM Quantum Platform and docs at <https://quantum.cloud.ibm.com/docs/>.
 
 The helper reads the repository-root `.env` regardless of the notebook working
@@ -111,7 +111,7 @@ legacy aliases. Parsing leaves the process environment unchanged and treats
 
 The runtime notebook:
 
-- initializes `QiskitRuntimeService` from environment or saved account,
+- initializes `QiskitRuntimeService` with an explicit token and instance from the process environment or repository-root `.env`,
 - discovers candidates with `service.backends(simulator=False, operational=True, min_num_qubits=5)`,
 - selects a target with `service.least_busy(...)`,
 - submits a minimal `SamplerV2` job in job mode,
@@ -146,7 +146,7 @@ See `CHANGELOG.md` for release history, `SECURITY.md` for vulnerability reportin
 
 ## Optional GPU smoke
 
-`notebooks/04_aer_gpu_smoke.ipynb` checks for Aer GPU support and runs a small GPU simulation if available. If GPU support is unavailable, it prints a skip message and exits cleanly.
+`notebooks/04_aer_gpu_smoke.ipynb` checks for Aer GPU support and runs a small GPU simulation if available. The GPU leg skips when Aer reports only other devices. Device discovery and advertised GPU execution errors fail the smoke test.
 
 See the [environment decision](teaching/phys3810-fa2026/ENVIRONMENT.md) and
 [validation report](teaching/phys3810-fa2026/VALIDATION.md) for exact tested
