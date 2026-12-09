@@ -146,7 +146,7 @@ See `CHANGELOG.md` for release history, `SECURITY.md` for vulnerability reportin
 
 ## Optional GPU smoke
 
-`notebooks/04_aer_gpu_smoke.ipynb` checks for Aer GPU support and runs a small GPU simulation if available. If GPU support is unavailable, it prints a skip message and exits cleanly.
+`notebooks/04_aer_gpu_smoke.ipynb` checks for Aer GPU support and runs a small GPU simulation if available. The GPU leg skips when Aer reports only other devices. Device discovery and advertised GPU execution errors fail the smoke test.
 
 See the [environment decision](teaching/phys3810-fa2026/ENVIRONMENT.md) and
 [validation report](teaching/phys3810-fa2026/VALIDATION.md) for exact tested
