@@ -117,7 +117,10 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(transport.call_count, 1)
 
     def test_lost_acknowledgement_keeps_budget_reserved_and_never_resends(self):
-        error = campaign.AcknowledgementUnknown("sensitive upstream text", "http_status", 503)
+        error = campaign.AcknowledgementUnknown(
+            "sensitive upstream text", "http_status", 503,
+            metadata={"unrecognized": "sensitive upstream text", "error_codes": [4317]},
+        )
         with patch.object(campaign, "post_job_once", side_effect=error) as post:
             with self.assertRaises(campaign.AcknowledgementUnknown):
                 campaign.dispatch_approved_bell(self.ledger, self.plan, self.proposal, self.approval,

@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import warnings
 
 from scripts.check_ibm_authentication import RUNTIME_VERSION, ReadinessError, read_open_instance
-from src.hardware_benchmarking.physical_bell import recover_bell, verified_binding
+from src.hardware_benchmarking.physical_bell import recover_bell, scoped_runtime_client, verified_binding
 from src.hardware_benchmarking.physical_campaign import (
     AcknowledgementUnknown,
     CampaignError,
@@ -31,6 +31,7 @@ from src.hardware_benchmarking.physical_campaign import (
     timestamp,
 )
 from src.hardware_benchmarking.physical_incident import collect_incident, collect_sdk_incident
+from src.hardware_benchmarking.physical_listing import collect_listing
 from src.hardware_benchmarking.physical_keyring import enroll_credentials, saved_credentials, validate_credentials
 
 
@@ -190,9 +191,20 @@ def _submit(args, plan, proposal, ledger) -> None:
         matches = [backend for backend in backends if backend.name == plan["target"]["backend"]]
         if len(matches) != 1:
             raise CampaignError("The priced backend is not uniquely available. Prepare a new proposal.")
+        client = scoped_runtime_client(service, crn)
         binding = verified_binding(matches[0], crn, plan, datetime.now(UTC))
-        pending = service.jobs(limit=1, instance=crn, pending=True, include_mocks=False)
-        if not isinstance(pending, list) or pending:
+
+        def read_pending(paging):
+            scoped_runtime_client(service, crn, expected=client)
+            try:
+                return client.jobs_get(limit=1, skip=paging["offset"], pending=True, include_mocks=False), {}
+            except Exception:
+                return None, {}
+            finally:
+                scoped_runtime_client(service, crn, expected=client)
+
+        pending, coverage = collect_listing(read_pending, crn, page_size=1, page_limit=1)
+        if coverage != "complete" or pending:
             raise CampaignError("Zero pending workloads could not be verified on the Open instance.")
         return binding
 

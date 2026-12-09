@@ -30,7 +30,12 @@ class OperatorTests(unittest.TestCase):
         self.manifest = campaign.save_manifest(self.directory, self.plan).stem
         self.binding["manifest_sha256"] = self.manifest
         self.proposal = campaign.save_manifest(self.directory, campaign.approval_proposal([self.plan])).stem
-        self.sdk_jobs = Mock(return_value=[])
+        self.service = Mock()
+        self.service.active_instance.return_value = CRN
+        self.client = self.service._active_api_client
+        self.client._instance = CRN
+        self.client.jobs_get.return_value = {"count": 0, "offset": 0, "jobs": []}
+        self.service.jobs.side_effect = AssertionError("high-level listing drops page metadata")
 
     def run_cli(self, operation, *flags, inputs=(), tty=True):
         args = ["run_physical_bell", operation, "--manifest", self.manifest]
@@ -39,8 +44,7 @@ class OperatorTests(unittest.TestCase):
         args.extend(flags)
         backend = Mock()
         backend.name = "test-device"
-        service = Mock()
-        service.jobs = self.sdk_jobs
+        service = self.service
         out, errors = StringIO(), StringIO()
         with (
             patch.object(cli, "STATE_DIRECTORY", self.directory),
@@ -153,7 +157,7 @@ class OperatorTests(unittest.TestCase):
         self.assertIn("cannot establish rejection", output)
         args = collect.call_args.args
         self.assertEqual(args[:3], (self.plan, ledger.attempt(self.manifest), CRN))
-        self.assertIs(args[3].jobs, self.sdk_jobs)
+        self.assertIs(args[3], self.service)
         self.assertEqual(args[4], NOW)
         credentials.assert_called_once_with(self.plan, use_keyring=True)
         reader.assert_called_once()
@@ -245,14 +249,38 @@ class OperatorTests(unittest.TestCase):
                     action.assert_not_called()
 
     def test_pending_or_unavailable_pending_information_blocks_dispatch(self):
-        for pending in ([object()], None):
-            with self.subTest(pending=pending):
-                self.sdk_jobs.return_value = pending
+        empty = {"count": 0, "offset": 0, "jobs": []}
+        for pages in (
+            [None], [{"jobs": [], "offset": 0}], [{"count": 0, "jobs": []}],
+            [{**empty, "count": 1}, empty], [{**empty, "offset": 41}],
+            [{"count": 1, "offset": 0, "jobs": [{"id": "pending-fixture"}]}],
+            [OSError("private upstream detail")],
+        ):
+            with self.subTest(pages=pages):
+                self.client.jobs_get.reset_mock()
+                self.client.jobs_get.side_effect = pages
                 code, output, *_other, dispatch = self.run_cli("submit", inputs=("10.00", f"SUBMIT {self.proposal}"))
                 self.assertEqual(code, 1)
                 self.assertIn("Zero pending workloads", output)
+                self.assertNotIn("private upstream detail", output)
                 dispatch.assert_not_called()
-        self.sdk_jobs.assert_called_with(limit=1, instance=CRN, pending=True, include_mocks=False)
+                self.client.jobs_get.assert_called_once_with(limit=1, skip=0, pending=True, include_mocks=False)
+
+    def test_pending_read_requires_the_original_client_and_instance(self):
+        for changed in ("instance", "client"):
+            with self.subTest(changed=changed):
+                self.client._instance = CRN
+                self.service._active_api_client = self.client
+                def change_scope(**kwargs):
+                    if changed == "client":
+                        self.service._active_api_client = Mock(_instance=CRN)
+                    else:
+                        self.client._instance = "different-instance"
+                    return {"count": 0, "offset": 0, "jobs": []}
+                self.client.jobs_get.side_effect = change_scope
+                code, _output, *_other, dispatch = self.run_cli("submit", inputs=("10.00", f"SUBMIT {self.proposal}"))
+                self.assertEqual(code, 1)
+                dispatch.assert_not_called()
 
     def test_exact_confirmation_and_fresh_target_reach_one_guarded_dispatch(self):
         code, output, credentials, iam, reader, verify, dispatch = self.run_cli(

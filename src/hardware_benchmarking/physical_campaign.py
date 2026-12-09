@@ -501,7 +501,7 @@ class CampaignLedger:
                 raise CampaignError("A reservation is required to record dispatch evidence.")
             db.execute("""
                 UPDATE dispatch_diagnostics SET phase=?,http_status=?,metadata=? WHERE manifest=? AND phase='reserved'
-            """, (error.phase, status, canonical_json(error.metadata).decode(), digest))
+            """, (error.phase, status, canonical_json(sanitize_response_metadata(error.metadata)).decode(), digest))
 
     def save_result(self, digest: str, job_id: str, result: dict) -> None:
         if result.get("source") != "physical_qpu" or result.get("manifest_sha256") != digest:
@@ -513,7 +513,7 @@ class CampaignLedger:
                 raise CampaignError("This result conflicts with the ledger.")
             db.execute("UPDATE attempts SET result=? WHERE manifest=?", (data, digest))
 
-    def settle(self, digest: str, job_id: str, metrics: dict, dashboard_confirmed_ru, *, as_displayed=False) -> None:
+    def settle(self, digest: str, job_id: str, metrics: dict, dashboard_confirmed_ru, *, as_displayed=False, reviewed_ids=None) -> None:
         usage = final_usage(metrics)
         if as_displayed:
             if not isinstance(dashboard_confirmed_ru, str) or not re.fullmatch(r"\d{1,6}\.\d{2,9}", dashboard_confirmed_ru):
@@ -530,6 +530,11 @@ class CampaignLedger:
             row = db.execute("SELECT * FROM attempts WHERE manifest=?", (digest,)).fetchone()
             if row is None or row["job_id"] != job_id or row["result"] is None or row["usage"] not in (None, usage):
                 raise CampaignError("Complete the result and job binding before settling usage.")
+            candidate_ids = {item["job_id"] for item in db.execute(
+                "SELECT DISTINCT job_id FROM job_candidates WHERE manifest=?", (digest,),
+            )}
+            if candidate_ids.difference((job_id,) if reviewed_ids is None else reviewed_ids):
+                raise CampaignError("Additional recovery candidates require review before settling usage.")
             result = json.loads(row["result"])
             outcome = result.get("outcome")
             if outcome not in ("control_passed", "control_failed", "malformed", "unavailable", "job_failed"):

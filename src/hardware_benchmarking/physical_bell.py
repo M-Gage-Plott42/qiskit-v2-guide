@@ -358,20 +358,24 @@ def compare_executor_params(expected, returned) -> str:
     try:
         if isinstance(returned, dict) and canonical_json(expected) == canonical_json(returned):
             return "exact"
+        if not all(isinstance(p, dict) and isinstance(p.get("schema_version"), str) for p in (expected, returned)):
+            return "unavailable"
+        if expected["schema_version"] != returned["schema_version"]:
+            return "different"
+        if expected["schema_version"] != "v2.0":
+            return "unavailable"
         records = []
         for params in (expected, returned):
-            if not isinstance(params, dict) or params.get("schema_version") != "v2.0":
-                return "different"
             settings = dict(params)
             program = settings["quantum_program"] = dict(params["quantum_program"])
             circuits = program["circuits"] = dict(program["circuits"])
             encoded = circuits.pop("b64_data")
             if circuits.get("num_programs") != 3 or not isinstance(encoded, str) or len(encoded) > 524_288:
-                return "different"
+                return "unavailable"
             inflater = zlib.decompressobj()
             raw = inflater.decompress(base64.b64decode(encoded, validate=True), 2_097_153)
             if not inflater.eof or inflater.unused_data or len(raw) > 2_097_152:
-                return "different"
+                return "unavailable"
             records.append(canonical_json(settings))
         if records[0] != records[1]:
             return "different"
@@ -394,7 +398,7 @@ def compare_executor_params(expected, returned) -> str:
         if decoded[0] == decoded[1] and len(decoded[0]) == 3:
             return "circuit_equivalent"
     except (ImportError, KeyError, TypeError, ValueError, RecursionError, QiskitError, OSError, zlib.error):
-        pass
+        return "unavailable"
     return "different"
 
 
@@ -440,7 +444,7 @@ def recover_bell(
     if attempt["disposition"] == "not_admitted":
         raise CampaignError("This attempt was closed with independently confirmed nonadmission evidence.")
     client = scoped_runtime_client(service, crn)
-    direct_ids = {item["job_id"] for item in attempt["candidates"] if item["source"] in ("dispatch", "legacy", "ibm_support")}
+    direct_ids = {item["job_id"] for item in attempt["candidates"]}
     if attempt["job_id"]:
         direct_ids.add(attempt["job_id"])
     if support_candidate_id is not None:
@@ -466,8 +470,7 @@ def recover_bell(
             direct[job_id] = read_candidate(job_id)
     jobs = {job_id: (job, params) for job_id, (status, job, params) in direct.items() if status == "returned"}
     coverage_complete = listing == "complete" and all(
-        status == "returned" or (status == "not_found" and job_id not in listed_ids)
-        for job_id, (status, _, _) in direct.items()
+        status == "returned" for status, _, _ in direct.values()
     )
     if not jobs:
         if not coverage_complete:
@@ -480,20 +483,24 @@ def recover_bell(
             backend = job._backend if isinstance(job, RuntimeJobV2) else job.backend()
             if not _job_binding_matches(job, client, crn, job_id):
                 conflict = "identity_or_instance_mismatch"
-            elif not isinstance(job.tags, list) or attempt["tag"] not in job.tags:
+            elif (not isinstance(job.tags, list) or not isinstance(job.primitive_id, str)
+                  or not isinstance(getattr(backend, "name", None), str)):
+                conflict = "verification_unavailable"
+            elif attempt["tag"] not in job.tags:
                 conflict = "tag_mismatch"
-            elif job.primitive_id != "executor" or getattr(backend, "name", None) != attempt["backend"]:
+            elif job.primitive_id != "executor" or backend.name != attempt["backend"]:
                 conflict = "target_or_primitive"
             elif not isinstance(params, dict):
                 conflict = "verification_unavailable"
-            elif compare_executor_params(plan["payload"]["params"], params) == "different":
-                conflict = "payload_mismatch"
             else:
-                verified[job_id] = job
-                continue
+                comparison = compare_executor_params(plan["payload"]["params"], params)
+                if comparison in ("exact", "circuit_equivalent"):
+                    verified[job_id] = job
+                    continue
+                conflict = "payload_mismatch" if comparison == "different" else "verification_unavailable"
         except Exception:
             conflict = "verification_unavailable"
-        if conflict in ("identity_or_instance_mismatch", "verification_unavailable"):
+        if conflict not in ("target_or_primitive", "payload_mismatch"):
             coverage_complete = False
         ledger.observe_candidate(digest, job_id, conflict)
     if len(verified) != 1:
@@ -527,5 +534,5 @@ def recover_bell(
     if not coverage_complete:
         raise CampaignError("Recovery coverage is incomplete. Keep the reservation open and defer billing reconciliation.")
     metrics = read_job(job.metrics)
-    ledger.settle(digest, job_id, metrics, dashboard_confirmed_ru, as_displayed=as_displayed)
+    ledger.settle(digest, job_id, metrics, dashboard_confirmed_ru, as_displayed=as_displayed, reviewed_ids=direct.keys())
     return "reconciled"

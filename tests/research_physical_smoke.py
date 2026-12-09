@@ -310,7 +310,6 @@ class PhysicalBellTests(unittest.TestCase):
         client.raw_job.side_effect = lambda job_id: {"id": job_id, "params": job.inputs}
         for page, message in (
             (self._page(0, 0), "No matching job"),
-            (self._page(2, 0, "mock-id", "other-id"), "Multiple jobs"),
             (None, "usable recovery listing"),
         ):
             client.jobs_get.return_value = page
@@ -365,7 +364,7 @@ class PhysicalBellTests(unittest.TestCase):
         job.inputs = {}
         service._decode_job.return_value = job
         client.jobs_get.return_value = self._page(1, 0, "wrong-id")
-        client.raw_job.return_value = {"id": "wrong-id", "params": {}}
+        client.raw_job.return_value = {"id": "wrong-id", "params": {"schema_version": "v1.0"}}
         with self.assertRaisesRegex(CampaignError, "No unique workload"):
             recover_bell(self.ledger, plan, service, CRN)
         self.assertIsNone(self.ledger.attempt(digest)["job_id"])
@@ -380,7 +379,7 @@ class PhysicalBellTests(unittest.TestCase):
         client.raw_job.side_effect = [
             RequestsApiError("not visible", status_code=404), {"id": "correct-id", "params": job.inputs},
         ]
-        self.assertEqual(recover_bell(self.ledger, plan, service, CRN), "waiting_for_terminal_result")
+        self.assertEqual(recover_bell(self.ledger, plan, service, CRN), "waiting_for_terminal_result_incomplete")
         row = self.ledger.attempt(digest)
         self.assertEqual(row["job_id"], "correct-id")
         self.assertTrue(row["job_verified"])
@@ -544,6 +543,64 @@ class PhysicalBellTests(unittest.TestCase):
         self.assertTrue(self.ledger.attempt(digest)["job_verified"])
         self.assertIsNone(self.ledger.attempt(digest)["usage"])
         service._run.assert_not_called()
+
+    def test_historical_listing_candidates_need_positive_disposition(self):
+        plan, digest, service, job, raw = self._recovery_fixture()
+        client = service._active_api_client
+        first_id = raw["id"]
+        other_id = "other-fixture"
+        client.jobs_get.side_effect = None
+        client.jobs_get.return_value = self._page(2, 0, first_id, other_id)
+        with self.assertRaisesRegex(CampaignError, "Multiple jobs"):
+            recover_bell(self.ledger, plan, service, CRN)
+        client.jobs_get.return_value = self._page(1, 0, first_id)
+        other = Mock(instance=CRN, tags=job.tags, primitive_id="executor", _api_client=client)
+        other.job_id.return_value = other_id
+        other.backend.return_value = job.backend.return_value
+        service._decode_job.side_effect = lambda item: job if item["id"] == first_id else other
+        job.metrics.return_value = {"usage": {"status": "complete", "value": 0.04, "unit": "resource_units"}}
+
+        # The other workload is absent from the listing, but both still match directly.
+        client.raw_job.side_effect = lambda ident: {**raw, "id": ident}
+        with self.assertRaisesRegex(CampaignError, "No unique workload"):
+            recover_bell(self.ledger, plan, service, CRN, "0.04", as_displayed=True)
+        self.assertIsNone(self.ledger.attempt(digest)["usage"])
+        client.raw_job.side_effect = [raw, RequestsApiError("not visible", status_code=404)]
+        with self.assertRaisesRegex(CampaignError, "coverage is incomplete"):
+            recover_bell(self.ledger, plan, service, CRN, "0.04", as_displayed=True)
+        pending = self.ledger.attempt(digest)
+        self.assertTrue(pending["job_verified"])
+        self.assertIsNotNone(pending["result"])
+        self.assertIsNone(pending["usage"])
+        self.assertIn({"job_id": other_id, "source": "tag_listing"}, pending["candidates"])
+        self.assertIn({"job_id": other_id, "source": "direct_not_found"}, pending["candidates"])
+        job.metrics.assert_not_called()
+
+        # Missing wire evidence is not a positive mismatch.
+        client.raw_job.side_effect = [raw, {"id": other_id, "params": {}}]
+        with self.assertRaisesRegex(CampaignError, "coverage is incomplete"):
+            recover_bell(self.ledger, plan, service, CRN, "0.04", as_displayed=True)
+        client.raw_job.side_effect = [raw, {"id": other_id, "params": {"schema_version": "v1.0"}}]
+        self.assertEqual(recover_bell(self.ledger, plan, service, CRN, "0.04", as_displayed=True), "reconciled")
+        settled = self.ledger.attempt(digest)
+        self.assertEqual(settled["usage"], 40_000)
+        self.assertIn({"job_id": other_id, "source": "payload_mismatch"}, settled["candidates"])
+        self.assertIn({"job_id": other_id, "source": "tag_listing"}, settled["candidates"])
+
+    def test_new_candidate_during_metrics_read_blocks_settlement(self):
+        plan, digest, service, job, _ = self._recovery_fixture()
+        client = service._active_api_client
+        client.jobs_get.side_effect = None
+        client.jobs_get.return_value = self._page(1, 0, "candidate-fixture")
+
+        def metrics():
+            self.ledger.observe_candidate(digest, "new-fixture", "tag_listing")
+            return {"usage": {"status": "complete", "value": 0.04, "unit": "resource_units"}}
+
+        job.metrics.side_effect = metrics
+        with self.assertRaisesRegex(CampaignError, "Additional recovery candidates"):
+            recover_bell(self.ledger, plan, service, CRN, "0.04", as_displayed=True)
+        self.assertIsNone(self.ledger.attempt(digest)["usage"])
 
     def test_malformed_recovery_pages_cannot_settle_an_independently_verified_job(self):
         plan, digest, service, job, _ = self._recovery_fixture()
