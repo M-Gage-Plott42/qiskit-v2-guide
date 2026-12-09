@@ -1,5 +1,6 @@
 # Classroom default: CPython 3.12, local CPU execution, no IBM account.
 # Full transitive resolution (including platform markers) lives in constraints-ci.txt.
+# constraints-ci.txt SHA-256: b60d604bb389adb1be73ff554eded6d54b97611b9e8a19f07bb6bc31a4aad9a3
 -c constraints-ci.txt
 qiskit[visualization]==2.6.1
 qiskit-aer==0.18.2
