@@ -29,7 +29,7 @@ defusedxml==0.7.1
 dill==0.4.1
 executing==2.3.0
 fastjsonschema==2.22.3
-fonttools==4.68.0
+fonttools==4.69.1
 fqdn==1.6.0
 h11==0.16.0
 httpcore==1.0.9
