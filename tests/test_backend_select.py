@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import os
 import tempfile
+import traceback
 import unittest
 from contextlib import chdir
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from src import backend_select
-from src.backend_select import MissingCredentialsError, RuntimeConfig, initialize_service
+from src.backend_select import (
+    BackendSelectionError,
+    MissingCredentialsError,
+    RuntimeConfig,
+    initialize_service,
+    list_candidate_backends,
+    select_least_busy_backend,
+)
 
 
 class RuntimeConfigTests(unittest.TestCase):
@@ -109,6 +117,11 @@ class RuntimeConfigTests(unittest.TestCase):
         os.environ["UNRELATED"] = "expanded"
         self.assertEqual(RuntimeConfig.from_env(self.env_path).token, "dummy-${UNRELATED}")
 
+    def test_configuration_representation_hides_credentials(self) -> None:
+        config = RuntimeConfig(token="dummy-sensitive-token", instance="dummy-sensitive-instance")
+        self.assertEqual(repr(config), "RuntimeConfig(channel='ibm_quantum_platform')")
+        self.assertEqual(str(config), repr(config))
+
     def test_default_initialization_uses_dotenv_with_mocked_service(self) -> None:
         self.write_env("QISKIT_IBM_TOKEN=dummy-token\nQISKIT_IBM_INSTANCE=dummy-instance\n")
         service_class = Mock()
@@ -146,6 +159,14 @@ class RuntimeInitializationTests(unittest.TestCase):
                     initialize_service(config)
                 service_class.assert_called_once_with()
 
+    def test_explicit_only_path_fails_closed_before_loading_runtime(self) -> None:
+        for config in (RuntimeConfig(), RuntimeConfig(token="dummy-token"),
+                       RuntimeConfig(token="dummy-token", instance="YOUR_INSTANCE_CRN")):
+            with self.subTest(config=config), patch.object(backend_select, "_runtime_service_class") as load:
+                with self.assertRaisesRegex(MissingCredentialsError, "requires an explicit instance"):
+                    initialize_service(config, allow_saved_account=False)
+                load.assert_not_called()
+
     def test_saved_account_failure_has_actionable_error(self) -> None:
         service_class = Mock(side_effect=RuntimeError("mock saved-account failure"))
         with patch.object(backend_select, "_runtime_service_class", return_value=service_class):
@@ -165,7 +186,28 @@ class RuntimeInitializationTests(unittest.TestCase):
             self.assertIn(guidance, message)
         self.assertNotIn(token, message)
         self.assertNotIn(instance, message)
+        self.assertNotIn(token, "".join(traceback.format_exception(raised.exception)))
+        self.assertNotIn(instance, "".join(traceback.format_exception(raised.exception)))
+        self.assertIsNone(raised.exception.__cause__)
+        self.assertIsNone(raised.exception.__context__)
         service_class.assert_called_once_with(channel="ibm_quantum_platform", token=token, instance=instance)
+
+    def test_backend_discovery_and_selection_errors_hide_sdk_details(self) -> None:
+        marker = "dummy-private-crn"
+        service = Mock()
+        service.backends.side_effect = RuntimeError(marker)
+        with self.assertRaisesRegex(BackendSelectionError, "Could not list") as listed:
+            list_candidate_backends(service)
+        self.assertNotIn(marker, "".join(traceback.format_exception(listed.exception)))
+        self.assertIsNone(listed.exception.__context__)
+
+        service.backends.side_effect = None
+        service.backends.return_value = [object()]
+        service.least_busy.side_effect = RuntimeError(marker)
+        with self.assertRaisesRegex(BackendSelectionError, "Failed to select") as selected:
+            select_least_busy_backend(service)
+        self.assertNotIn(marker, "".join(traceback.format_exception(selected.exception)))
+        self.assertIsNone(selected.exception.__context__)
 
 
 if __name__ == "__main__":
